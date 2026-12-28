@@ -17,7 +17,7 @@ const STAGES = [
   'Warming the DoH client',
 ];
 
-export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.0', isReady, error, onRetry, onDismiss }) => {
+export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.1', isReady, error, onRetry, onDismiss }) => {
   const [stage, setStage] = useState(0);
   const [fading, setFading] = useState(false);
 

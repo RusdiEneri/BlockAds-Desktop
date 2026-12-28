@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.1] - 2026-12-28
 
 ### Changed
 - Rewrote the DNS engine and desktop shell from Go/Wails v2 to Rust/Tauri v2 (`src-tauri/`).

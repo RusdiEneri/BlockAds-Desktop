@@ -188,7 +188,7 @@ export function App() {
     <div className="flex h-screen w-screen overflow-hidden bg-[#0d1117] text-[#f0f6fc]">
       {showSplash ? (
         <SplashScreen
-          version={appInfo?.version ?? '0.5.0'}
+          version={appInfo?.version ?? '0.5.1'}
           isReady={!booting && !bootError}
           error={bootError}
           onRetry={boot}
@@ -199,7 +199,7 @@ export function App() {
       <Sidebar
         currentTab={tab}
         onSelectTab={setTab}
-        appVersion={appInfo ? `v${appInfo.version}` : 'v0.5.0'}
+        appVersion={appInfo ? `v${appInfo.version}` : 'v0.5.1'}
         isProtected={status?.systemDns ?? false}
       />
 
