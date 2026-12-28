@@ -31,7 +31,7 @@
 
   --color-on-surface: #f0f6fc;
   --color-on-surface-variant: #8b949e;
-  --color-on-surface-tertiary: #6e7681;
+  --color-on-surface-tertiary: #8b949e;
 
   --color-amber: #ffc107;
   --color-security: #ff9800;
@@ -131,28 +131,8 @@
   animation: pulse-soft 1.5s ease-in-out infinite;
 }
 
-/* Slow orbit for the feature chips around the shield. */
-@keyframes orbit {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-.orbit-slow {
-  animation: orbit 28s linear infinite;
-}
-
-.orbit-counter {
-  animation: orbit 28s linear infinite reverse;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .pulse-soft,
-  .orbit-slow,
-  .orbit-counter {
+  .pulse-soft {
     animation: none;
   }
 }

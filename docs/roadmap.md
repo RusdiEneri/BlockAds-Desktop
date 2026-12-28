@@ -1,4 +1,6 @@
-# BlockAds Desktop — Development Roadmap
+# BlockAds Desktop: Development Roadmap
+
+> Note: Milestones 01 to 04 below record the original Go/Wails v2 development history. The backend and desktop shell have since been rewritten in Rust and Tauri v2 (`src-tauri/`); see [`README.md`](../README.md) for current status.
 
 This roadmap defines the engineering milestones for BlockAds Desktop, moving from initial desktop shell to a lightweight two-component Windows Service + Wails Desktop architecture inspired by the functional strengths of AdGuard Home.
 
@@ -70,7 +72,7 @@ This roadmap defines the engineering milestones for BlockAds Desktop, moving fro
   - High-performance benchmarked operations (< 0.2µs cache hits, sub-30ns misses).
 - [x] **Handler Integration (`internal/dnsengine`)**:
   - Dynamic rule changes immediately override cached entries.
-- [x] **Correctness Audit & Circuit Breaker (`internal/cache`, `internal/dnsengine` — Milestone 04A.1)**:
+- [x] **Correctness Audit & Circuit Breaker (`internal/cache`, `internal/dnsengine`, Milestone 04A.1)**:
   - RFC 1035/2181 zero-TTL compliance: responses with TTL=0 are strictly uncacheable.
   - RFC 2308 negative caching: strictly requires valid SOA metadata; name-level NXDOMAIN caching.
   - EDNS/OPT isolation and 0x20 mixed-casing Question preservation on cache hits.
@@ -80,19 +82,19 @@ This roadmap defines the engineering milestones for BlockAds Desktop, moving fro
 ---
 
 ## Milestone 04B: DNS Rewrites, Persistent Storage & Scheduler
-- [x] **DNS Rewrites Subsystem (`internal/rewrites` — Completed)**:
+- [x] **DNS Rewrites Subsystem (`internal/rewrites`, Completed)**:
   - Exact and wildcard domain rewrites to custom IPv4/IPv6 addresses (e.g., `nas.home.arpa A 192.168.18.11`, `*.lab.home.arpa A 10.10.10.10`).
   - CNAME aliases and chained resolution (`memos.home.arpa CNAME nas.home.arpa`) with circular loop detection (visited tracking and 8-hop depth cap returning SERVFAIL).
   - RFC 1034 NODATA synthesis when domain exists in rewrites but requested query type does not, preventing local domain leakage upstream.
   - Strict precedence in `ServeDNS`: evaluated before blocklists and before DNS cache, guaranteeing immediate local resolution without stale cache interference.
-- [x] **SQLite Persistence Foundation (`internal/storage` — Completed)**:
+- [x] **SQLite Persistence Foundation (`internal/storage`, Completed)**:
   - Pure Go SQLite integration (`modernc.org/sqlite v1.36.0`, BSD-3-Clause, zero CGO requirement) operating in WAL mode with normal synchronous mode.
   - Foreign keys enabled, busy timeout 5000ms, single connection pool (`MaxOpenConns(1)`) eliminating database lock contention on Windows.
   - Automated schema migrations engine (`schema_migrations` tracking table) with Version 1 schema for settings, rewrites, custom rules, subscriptions, snapshots, and query events.
   - Filter snapshot storage strategy: SQLite `filter_snapshots` table with atomic ACID transaction linkage to subscription metadata, SHA-256 integrity verification, 25MB size bound, and deduplication.
   - Non-blocking asynchronous query logger (`internal/storage/async_logger.go`): bounded channel queue (capacity 4096), batch inserts in single transactions (100 events or 200ms), dropped-event telemetry, ~13.7ns enqueue overhead on DNS response path with zero disk I/O.
   - Startup reconciliation (`storage.ReconcileActiveState`): restores persistent rewrites, custom rules, and filter snapshots in deterministic order, preserving working active matchers on failure.
-- [x] **Filter List Manager & Scheduler (`internal/filtermanager` — Milestone 04B.3 Completed)**:
+- [x] **Filter List Manager & Scheduler (`internal/filtermanager`, Milestone 04B.3 Completed)**:
   - Persistent subscriptions backed by SQLite `filter_subscriptions` and `filter_snapshots` tables.
   - Safe downloader (`client.go`) enforcing HTTPS by default, bounded redirects with HTTPS-to-HTTP downgrade rejection, SSRF protection against loopback/private/link-local/multicast IP destinations (`net.Dialer.Control` IP validation), and strict 25MB response bounds.
   - RFC 9110 HTTP conditional requests with persistent `ETag` (`If-None-Match`) and `Last-Modified` (`If-Modified-Since`) validators.
@@ -103,7 +105,7 @@ This roadmap defines the engineering milestones for BlockAds Desktop, moving fro
   - Provenance & determinism: disabling a subscription removes only its contributed rules while retaining domains blocked by other active lists; custom allow/block rules maintain top precedence.
   - Context-managed background scheduler (`scheduler.go`) with configurable interval (default 24h), pseudo-random jitter (±10%), bounded download concurrency (semaphore cap of 2), bounded exponential retry for transient errors, and clean context shutdown.
   - Full frontend integration in `FilterListsView.tsx` with honest status indicators (IN MATCHER, PENDING SYNC, DISABLED), last attempt/success timestamps, rule counts, add subscription modal with SSRF validation, delete with cascade, and manual per-list/all-list refresh.
-- [x] **SafeSearch DNS Policies (`internal/safesearch` — Milestone 04B.4A Completed)**:
+- [x] **SafeSearch DNS Policies (`internal/safesearch`, Milestone 04B.4A Completed)**:
   - Extensible, data-driven provider registry (`internal/safesearch/registry.go`):
     - **Google Search**: Canonical CNAME target `forcesafesearch.google.com` (mapping `www.google.com` and international Google regional search domains).
     - **Microsoft Bing**: Canonical strict target `strict.bing.com` (mapping `www.bing.com` and `edgeservices.bing.com` for Edge sidebar search).

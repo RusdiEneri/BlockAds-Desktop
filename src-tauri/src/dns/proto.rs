@@ -1,12 +1,11 @@
 //! DNS wire format handling.
 //!
 //! BlockAds only needs a slice of RFC 1035: read a header and question,
-//! synthesise replies, and walk records to age TTLs. Doing that by hand keeps
-//! the proxy allocation-free on the hot path and removes a large dependency
-//! from the build.
+//! synthesise replies, and walk records to age TTLs or inspect EDNS options.
 
 const HEADER_LEN: usize = 12;
 pub const MAX_MESSAGE: usize = 65_535;
+const COMPRESSION_PTR_QNAME: [u8; 2] = [0xC0, 0x0C];
 
 pub mod rcode {
     pub const NOERROR: u8 = 0;
@@ -88,39 +87,106 @@ impl Request {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Answer,
+    Authority,
+    Additional,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EdnsInfo {
+    pub has_opt: bool,
+    pub do_bit: bool,
+    /// True when the query carries ECS (option 8), Cookie (option 10), or a
+    /// malformed OPT record that must bypass the shared cache.
+    pub client_specific: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RecordSpan {
+    section: Section,
+    ttl_at: usize,
+    rrtype: u16,
+    rdata_at: usize,
+    rdata_len: usize,
+}
+
+#[inline]
 fn read_u16(buf: &[u8], at: usize) -> Option<u16> {
     let hi = *buf.get(at)? as u16;
-    let lo = *buf.get(at + 1)? as u16;
+    let lo = *buf.get(at.checked_add(1)?)? as u16;
     Some((hi << 8) | lo)
 }
 
+#[inline]
+fn read_u32(buf: &[u8], at: usize) -> Option<u32> {
+    let end = at.checked_add(4)?;
+    let bytes = buf.get(at..end)?;
+    Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+#[inline]
 fn write_u16(buf: &mut Vec<u8>, value: u16) {
     buf.extend_from_slice(&value.to_be_bytes());
 }
 
+#[inline]
 fn write_u32(buf: &mut Vec<u8>, value: u32) {
     buf.extend_from_slice(&value.to_be_bytes());
 }
 
-/// Read a (possibly compressed) domain name starting at `at`.
-/// Returns the label text and the offset just past the name in the source.
-fn read_name(buf: &[u8], at: usize) -> Option<(String, usize)> {
-    let mut labels: Vec<String> = Vec::new();
+/// Skip a (possibly compressed) domain name without allocating.
+fn skip_name(buf: &[u8], at: usize) -> Option<usize> {
     let mut pos = at;
-    let mut jumps = 0;
-    let mut end: Option<usize> = None;
+    let mut walked = 0usize;
     loop {
         let len = *buf.get(pos)? as usize;
         if len & 0xC0 == 0xC0 {
-            let pointer = ((len & 0x3F) << 8) | *buf.get(pos + 1)? as usize;
+            let lo = *buf.get(pos.checked_add(1)?)? as usize;
+            let pointer = ((len & 0x3F) << 8) | lo;
+            // Reject forward/self pointers; skip ends immediately at the pointer bytes.
+            if pointer >= pos {
+                return None;
+            }
+            return Some(pos + 2);
+        }
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if len > 63 || len & 0xC0 != 0 {
+            return None;
+        }
+        let next = pos.checked_add(1)?.checked_add(len)?;
+        if next >= buf.len() {
+            return None;
+        }
+        walked += 1 + len;
+        if walked > 255 {
+            return None;
+        }
+        pos = next;
+    }
+}
+
+/// Read a (possibly compressed) domain name into a single `String`.
+fn read_name(buf: &[u8], at: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut pos = at;
+    let mut jumps = 0u8;
+    let mut end: Option<usize> = None;
+    let mut total_wire = 0usize;
+    loop {
+        let len = *buf.get(pos)? as usize;
+        if len & 0xC0 == 0xC0 {
+            let lo = *buf.get(pos.checked_add(1)?)? as usize;
+            let pointer = ((len & 0x3F) << 8) | lo;
             if end.is_none() {
                 end = Some(pos + 2);
             }
-            if pointer >= pos || jumps > 16 {
-                // Forward pointers are invalid; refuse rather than loop.
-                if jumps > 16 {
-                    return None;
-                }
+            // RFC 1035 pointers must point backwards to prevent cycles and forward tricks.
+            if pointer >= pos || jumps >= 16 {
+                return None;
             }
             jumps += 1;
             pos = pointer;
@@ -132,22 +198,30 @@ fn read_name(buf: &[u8], at: usize) -> Option<(String, usize)> {
             }
             break;
         }
-        if len > 63 {
+        if len > 63 || len & 0xC0 != 0 {
             return None;
         }
-        let start = pos + 1;
-        let chunk = buf.get(start..start + len)?;
-        labels.push(String::from_utf8_lossy(chunk).into_owned());
-        pos = start + len;
+        total_wire = total_wire.checked_add(len + 1)?;
+        if total_wire > 255 {
+            return None;
+        }
+        let start = pos.checked_add(1)?;
+        let finish = start.checked_add(len)?;
+        let chunk = buf.get(start..finish)?;
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(&String::from_utf8_lossy(chunk));
+        pos = finish;
         if pos >= buf.len() {
             return None;
         }
     }
-    Some((labels.join("."), end.unwrap_or(pos)))
+    Some((out, end.unwrap_or(pos)))
 }
 
-/// Parse a request far enough to answer it. Extra sections are preserved but
-/// not interpreted, which keeps EDNS handling byte transparent.
+/// Parse a request far enough to answer it. Extra sections are preserved
+/// byte-for-byte so EDNS handling stays transparent.
 pub fn parse_request(buf: &[u8]) -> Option<Request> {
     if buf.len() < HEADER_LEN {
         return None;
@@ -176,8 +250,8 @@ pub fn parse_request(buf: &[u8]) -> Option<Request> {
     }
     let (name, after_name) = read_name(buf, HEADER_LEN)?;
     let qtype = read_u16(buf, after_name)?;
-    let qclass = read_u16(buf, after_name + 2)?;
-    let question_end = after_name + 4;
+    let qclass = read_u16(buf, after_name.checked_add(2)?)?;
+    let question_end = after_name.checked_add(4)?;
     Some(Request {
         header,
         question: Question {
@@ -192,9 +266,9 @@ pub fn parse_request(buf: &[u8]) -> Option<Request> {
 }
 
 fn start_reply(request: &Request, rcode: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_LEN + request.question_bytes.len() + 64);
+    let mut out = Vec::with_capacity(HEADER_LEN + request.question_bytes.len() + 32);
     write_u16(&mut out, request.header.id);
-    // QR=1, keep opcode, RD and CD bits, set RA, non-authoritative.
+    // QR=1, keep opcode, RD and CD bits, set RA, clear AA and AD.
     let mut flags = 0x8000u16;
     flags |= request.header.flags & 0x7800; // opcode
     flags |= request.header.flags & 0x0100; // RD
@@ -210,19 +284,15 @@ fn start_reply(request: &Request, rcode: u8) -> Vec<u8> {
             request.header.qdcount
         },
     );
-    write_u16(&mut out, 0); // an
-    write_u16(&mut out, 0); // ns
-    write_u16(&mut out, 0); // ar
+    write_u16(&mut out, 0);
+    write_u16(&mut out, 0);
+    write_u16(&mut out, 0);
     out.extend_from_slice(&request.question_bytes);
     out
 }
 
-fn write_answer_name(out: &mut Vec<u8>, request: &Request) {
-    out.extend_from_slice(&request.question_bytes[..request.question_bytes.len() - 4]);
-}
-
-/// NOERROR/NODATA reply, the answer used for non A/AAAA queries to blocked
-/// domains and for rewrite domains that carry no record of that type.
+/// NOERROR/NODATA reply, used for non A/AAAA queries to blocked domains and
+/// for rewrite domains that carry no record of that type.
 pub fn nodata_reply(request: &Request) -> Vec<u8> {
     start_reply(request, rcode::NOERROR)
 }
@@ -232,13 +302,12 @@ pub fn error_reply(request: &Request, rcode: u8) -> Vec<u8> {
 }
 
 /// Blocked query: A answers 0.0.0.0, AAAA answers ::, everything else NODATA.
-/// No fabricated CNAME, MX or HTTPS records.
 pub fn sinkhole_reply(request: &Request, ttl: u32) -> Vec<u8> {
     let mut out = start_reply(request, rcode::NOERROR);
     match request.question.qtype {
         qtype::A => {
             set_counts(&mut out, 1, 0, 0);
-            write_answer_name(&mut out, request);
+            out.extend_from_slice(&COMPRESSION_PTR_QNAME);
             write_u16(&mut out, qtype::A);
             write_u16(&mut out, 1);
             write_u32(&mut out, ttl);
@@ -247,7 +316,7 @@ pub fn sinkhole_reply(request: &Request, ttl: u32) -> Vec<u8> {
         }
         qtype::AAAA => {
             set_counts(&mut out, 1, 0, 0);
-            write_answer_name(&mut out, request);
+            out.extend_from_slice(&COMPRESSION_PTR_QNAME);
             write_u16(&mut out, qtype::AAAA);
             write_u16(&mut out, 1);
             write_u32(&mut out, ttl);
@@ -263,7 +332,7 @@ pub fn sinkhole_reply(request: &Request, ttl: u32) -> Vec<u8> {
 pub fn address_reply(request: &Request, qtype: u16, rdata: &[u8], ttl: u32) -> Vec<u8> {
     let mut out = start_reply(request, rcode::NOERROR);
     set_counts(&mut out, 1, 0, 0);
-    write_answer_name(&mut out, request);
+    out.extend_from_slice(&COMPRESSION_PTR_QNAME);
     write_u16(&mut out, qtype);
     write_u16(&mut out, 1);
     write_u32(&mut out, ttl);
@@ -282,15 +351,21 @@ pub fn cname_reply(
 ) -> Vec<u8> {
     let mut out = start_reply(request, rcode::NOERROR);
     set_counts(&mut out, if trailing.is_some() { 2 } else { 1 }, 0, 0);
-    write_answer_name(&mut out, request);
+    out.extend_from_slice(&COMPRESSION_PTR_QNAME);
     write_u16(&mut out, qtype::CNAME);
     write_u16(&mut out, 1);
     write_u32(&mut out, ttl);
     let encoded = encode_name(target);
     write_u16(&mut out, encoded.len() as u16);
+    let target_offset = out.len();
     out.extend_from_slice(&encoded);
     if let Some((qtype_value, rdata, addr_ttl)) = trailing {
-        out.extend_from_slice(&encoded);
+        if target_offset <= 0x3FFF {
+            let ptr = 0xC000u16 | (target_offset as u16);
+            write_u16(&mut out, ptr);
+        } else {
+            out.extend_from_slice(&encoded);
+        }
         write_u16(&mut out, qtype_value);
         write_u16(&mut out, 1);
         write_u32(&mut out, addr_ttl);
@@ -328,240 +403,262 @@ pub fn set_id(message: &mut [u8], id: u16) {
 }
 
 /// Copy the client's question bytes (with its letter casing) onto a cached
-/// response. Same length by construction, because the name is identical.
+/// response when the question section matches in length.
 pub fn apply_question_case(message: &mut [u8], request: &Request) {
+    if request.question_bytes.is_empty() || read_u16(message, 4) != Some(1) {
+        return;
+    }
     let start = HEADER_LEN;
     let end = start + request.question_bytes.len();
-    if message.len() >= end && !request.question_bytes.is_empty() {
+    if message.len() >= end {
         message[start..end].copy_from_slice(&request.question_bytes);
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RecordSpan {
-    ttl_at: usize,
-    rrtype: u16,
-    rdata_at: usize,
-    rdata_len: usize,
-}
-
-/// Walk every resource record, calling `f` with the TTL offset.
-fn walk_records(buf: &[u8], mut f: impl FnMut(RecordSpan)) -> Option<()> {
-    for span in list_records(buf)? {
-        f(span);
-    }
-    Some(())
-}
-
-/// Collect every record span first, so callers can mutate the buffer while
-/// iterating without fighting the borrow checker.
-fn list_records(buf: &[u8]) -> Option<Vec<RecordSpan>> {
-    let mut spans = Vec::new();
-    let header = Header {
-        id: 0,
-        flags: 0,
-        qdcount: read_u16(buf, 4)?,
-        ancount: read_u16(buf, 6)?,
-        nscount: read_u16(buf, 8)?,
-        arcount: read_u16(buf, 10)?,
-    };
+/// Walk every resource record without heap allocation, passing section and
+/// offsets to `f`. Stops cleanly on truncation or malformed names.
+fn for_each_record(buf: &[u8], mut f: impl FnMut(RecordSpan) -> bool) -> Option<()> {
+    let qdcount = read_u16(buf, 4)? as usize;
+    let ancount = read_u16(buf, 6)? as usize;
+    let nscount = read_u16(buf, 8)? as usize;
+    let arcount = read_u16(buf, 10)? as usize;
     let mut pos = HEADER_LEN;
-    for _ in 0..header.qdcount {
-        let (_, next) = read_name(buf, pos)?;
-        pos = next + 4;
-    }
-    let total = header.ancount as usize + header.nscount as usize + header.arcount as usize;
-    for _ in 0..total {
-        let (_, after_name) = read_name(buf, pos)?;
-        let rrtype = read_u16(buf, after_name)?;
-        let rdlen = read_u16(buf, after_name + 8)? as usize;
-        spans.push(RecordSpan {
-            ttl_at: after_name + 4,
-            rrtype,
-            rdata_at: after_name + 10,
-            rdata_len: rdlen,
-        });
-        pos = after_name + 10 + rdlen;
+    for _ in 0..qdcount {
+        let next = skip_name(buf, pos)?;
+        pos = next.checked_add(4)?;
         if pos > buf.len() {
             return None;
         }
     }
-    Some(spans)
+    let sections = [
+        (Section::Answer, ancount),
+        (Section::Authority, nscount),
+        (Section::Additional, arcount),
+    ];
+    for (section, count) in sections {
+        for _ in 0..count {
+            let after_name = skip_name(buf, pos)?;
+            let rrtype = read_u16(buf, after_name)?;
+            let ttl_at = after_name.checked_add(4)?;
+            let rdlen = read_u16(buf, after_name.checked_add(8)?)? as usize;
+            let rdata_at = after_name.checked_add(10)?;
+            let next = rdata_at.checked_add(rdlen)?;
+            if next > buf.len() {
+                return None;
+            }
+            let keep_going = f(RecordSpan {
+                section,
+                ttl_at,
+                rrtype,
+                rdata_at,
+                rdata_len: rdlen,
+            });
+            if !keep_going {
+                return Some(());
+            }
+            pos = next;
+        }
+    }
+    Some(())
 }
 
-/// Subtract `elapsed` seconds from every record TTL, never below zero.
+/// Subtract `elapsed_secs` from every non-OPT record TTL without going below zero.
 pub fn age_message(message: &mut [u8], elapsed_secs: u64) {
-    if elapsed_secs == 0 {
+    if elapsed_secs == 0 || message.len() < HEADER_LEN {
         return;
     }
     let elapsed = elapsed_secs.min(u32::MAX as u64) as u32;
-    let Some(spans) = list_records(&message[..]) else {
+    let Some(qdcount) = read_u16(message, 4).map(|v| v as usize) else {
         return;
     };
-    for span in spans {
-        let at = span.ttl_at;
-        if at + 4 > message.len() {
-            continue;
+    let Some(ancount) = read_u16(message, 6).map(|v| v as usize) else {
+        return;
+    };
+    let Some(nscount) = read_u16(message, 8).map(|v| v as usize) else {
+        return;
+    };
+    let Some(arcount) = read_u16(message, 10).map(|v| v as usize) else {
+        return;
+    };
+    let mut pos = HEADER_LEN;
+    for _ in 0..qdcount {
+        let Some(next) = skip_name(message, pos).and_then(|n| n.checked_add(4)) else {
+            return;
+        };
+        if next > message.len() {
+            return;
         }
-        let ttl = u32::from_be_bytes([
-            message[at],
-            message[at + 1],
-            message[at + 2],
-            message[at + 3],
-        ]);
-        let next = ttl.saturating_sub(elapsed);
-        message[at..at + 4].copy_from_slice(&next.to_be_bytes());
+        pos = next;
+    }
+    let total = ancount + nscount + arcount;
+    for _ in 0..total {
+        let Some(after_name) = skip_name(message, pos) else {
+            return;
+        };
+        let Some(rrtype) = read_u16(message, after_name) else {
+            return;
+        };
+        let Some(ttl_at) = after_name.checked_add(4) else {
+            return;
+        };
+        let Some(rdlen) = after_name
+            .checked_add(8)
+            .and_then(|at| read_u16(message, at))
+            .map(|v| v as usize)
+        else {
+            return;
+        };
+        let Some(next) = after_name
+            .checked_add(10)
+            .and_then(|at| at.checked_add(rdlen))
+        else {
+            return;
+        };
+        if next > message.len() {
+            return;
+        }
+        if rrtype != qtype::OPT {
+            if let Some(ttl) = read_u32(message, ttl_at) {
+                let updated = ttl.saturating_sub(elapsed);
+                message[ttl_at..ttl_at + 4].copy_from_slice(&updated.to_be_bytes());
+            }
+        }
+        pos = next;
     }
 }
 
 /// Clamp SOA records in the authority section, used when caching negatives.
 pub fn clamp_soa_ttl(message: &mut [u8], max_ttl: u32) {
-    let Some(spans) = list_records(&message[..]) else {
-        return;
-    };
-    for span in spans {
-        if span.rrtype != qtype::SOA {
-            continue;
+    let mut patches: [usize; 8] = [0; 8];
+    let mut patch_count = 0usize;
+    let _ = for_each_record(message, |span| {
+        if span.section == Section::Authority && span.rrtype == qtype::SOA {
+            if let Some(ttl) = read_u32(message, span.ttl_at) {
+                if ttl > max_ttl && patch_count < patches.len() {
+                    patches[patch_count] = span.ttl_at;
+                    patch_count += 1;
+                }
+            }
         }
-        let at = span.ttl_at;
-        if at + 4 > message.len() {
-            continue;
-        }
-        let ttl = u32::from_be_bytes([
-            message[at],
-            message[at + 1],
-            message[at + 2],
-            message[at + 3],
-        ]);
-        if ttl > max_ttl {
-            message[at..at + 4].copy_from_slice(&max_ttl.to_be_bytes());
-        }
+        true
+    });
+    for &at in &patches[..patch_count] {
+        message[at..at + 4].copy_from_slice(&max_ttl.to_be_bytes());
     }
 }
 
 /// Every A record address in the answer section, in wire order.
 pub fn a_record_addresses(message: &[u8]) -> Vec<std::net::Ipv4Addr> {
     let mut out = Vec::new();
-    let Some(spans) = list_records(message) else {
-        return out;
-    };
-    for span in spans {
-        if span.rrtype != qtype::A || span.rdata_len != 4 {
-            continue;
+    let _ = for_each_record(message, |span| {
+        if span.section == Section::Answer && span.rrtype == qtype::A && span.rdata_len == 4 {
+            let at = span.rdata_at;
+            out.push(std::net::Ipv4Addr::new(
+                message[at],
+                message[at + 1],
+                message[at + 2],
+                message[at + 3],
+            ));
         }
-        let end = span.rdata_at + 4;
-        if end > message.len() {
-            continue;
-        }
-        out.push(std::net::Ipv4Addr::new(
-            message[span.rdata_at],
-            message[span.rdata_at + 1],
-            message[span.rdata_at + 2],
-            message[span.rdata_at + 3],
-        ));
-    }
+        span.section == Section::Answer
+    });
     out
 }
 
-/// Shortest TTL among A/AAAA/CNAME answer records. Zero means "do not cache".
+/// Shortest TTL among A/AAAA/CNAME records in the answer section.
 pub fn answer_ttl(message: &[u8]) -> Option<u32> {
     let mut min: Option<u32> = None;
-    walk_records(message, |span| {
-        if !matches!(span.rrtype, qtype::A | qtype::AAAA | qtype::CNAME) {
-            return;
+    for_each_record(message, |span| {
+        if span.section != Section::Answer {
+            return false;
         }
-        if span.ttl_at + 4 > message.len() {
-            return;
+        if matches!(span.rrtype, qtype::A | qtype::AAAA | qtype::CNAME) {
+            if let Some(ttl) = read_u32(message, span.ttl_at) {
+                min = Some(min.map_or(ttl, |current| current.min(ttl)));
+            }
         }
-        let ttl = u32::from_be_bytes([
-            message[span.ttl_at],
-            message[span.ttl_at + 1],
-            message[span.ttl_at + 2],
-            message[span.ttl_at + 3],
-        ]);
-        min = Some(min.map_or(ttl, |current| current.min(ttl)));
-    });
+        true
+    })?;
     min
 }
 
-/// SOA derived negative TTL per RFC 2308: min(SOA TTL, SOA MINIMUM).
+/// SOA derived negative TTL per RFC 2308: min(SOA TTL, SOA MINIMUM) from the
+/// authority section.
 pub fn negative_ttl(message: &[u8]) -> Option<u32> {
     let mut found: Option<u32> = None;
-    walk_records(message, |span| {
-        if span.rrtype != qtype::SOA || found.is_some() {
-            return;
+    for_each_record(message, |span| {
+        if span.section != Section::Authority || span.rrtype != qtype::SOA {
+            return span.section != Section::Additional;
         }
-        let ttl = u32::from_be_bytes([
-            message[span.ttl_at],
-            message[span.ttl_at + 1],
-            message[span.ttl_at + 2],
-            message[span.ttl_at + 3],
-        ]);
+        // SOA RDATA ends with five u32 fields (20 bytes); MINIMUM is the last.
+        if span.rdata_len < 20 {
+            return true;
+        }
+        let Some(ttl) = read_u32(message, span.ttl_at) else {
+            return true;
+        };
         let rdata_end = span.rdata_at + span.rdata_len;
-        // SOA RDATA: mname, rname, then five u32 fields; MINIMUM is the last.
-        if rdata_end > message.len() || rdata_end < 20 {
-            return;
+        if let Some(minimum) = read_u32(message, rdata_end - 4) {
+            found = Some(ttl.min(minimum));
+            return false;
         }
-        let minimum = u32::from_be_bytes([
-            message[rdata_end - 4],
-            message[rdata_end - 3],
-            message[rdata_end - 2],
-            message[rdata_end - 1],
-        ]);
-        found = Some(ttl.min(minimum));
-    });
+        true
+    })?;
     found
 }
 
-/// True when the message carries an EDNS Client Subnet or Cookie option.
-/// Those queries bypass the shared cache because the answer is client specific.
-pub fn has_client_specific_edns(message: &[u8]) -> bool {
+/// Inspect EDNS OPT records in the additional section in one zero-allocation pass.
+pub fn edns_info(message: &[u8]) -> EdnsInfo {
     let arcount = match read_u16(message, 10) {
         Some(v) => v,
-        None => return false,
+        None => return EdnsInfo::default(),
     };
     if arcount == 0 {
-        return false;
+        return EdnsInfo::default();
     }
-    let mut client_specific = false;
-    let qdcount = read_u16(message, 4).unwrap_or(0);
-    let mut pos = HEADER_LEN;
-    for _ in 0..qdcount {
-        let Some((_, next)) = read_name(message, pos) else {
+    let mut info = EdnsInfo::default();
+    let parsed = for_each_record(message, |span| {
+        if span.section != Section::Additional || span.rrtype != qtype::OPT {
             return true;
-        };
-        pos = next + 4;
-    }
-    let total = read_u16(message, 6).unwrap_or(0) as usize
-        + read_u16(message, 8).unwrap_or(0) as usize
-        + arcount as usize;
-    for _ in 0..total {
-        let Some((_, after_name)) = read_name(message, pos) else {
-            return true;
-        };
-        let Some(rrtype) = read_u16(message, after_name) else {
-            return true;
-        };
-        let Some(rdlen) = read_u16(message, after_name + 8) else {
-            return true;
-        };
-        let rdata_at = after_name + 10;
-        let rdata_end = rdata_at + rdlen as usize;
-        if rrtype == qtype::OPT && rdata_end <= message.len() {
-            let mut opt = rdata_at;
-            while opt + 4 <= rdata_end {
-                let code = read_u16(message, opt).unwrap_or(0);
-                let len = read_u16(message, opt + 2).unwrap_or(0) as usize;
-                // 8 = ECS, 10 = Cookie. Padding (12) stays cacheable.
-                if code == 8 || code == 10 {
-                    client_specific = true;
-                }
-                opt += 4 + len;
+        }
+        info.has_opt = true;
+        // RFC 6891: DO bit is bit 15 of the extended RCODE/flags TTL field.
+        if let Some(ext_flags) = read_u16(message, span.ttl_at + 2) {
+            if ext_flags & 0x8000 != 0 {
+                info.do_bit = true;
             }
         }
-        pos = rdata_end;
+        let rdata_end = span.rdata_at + span.rdata_len;
+        let mut opt = span.rdata_at;
+        while opt < rdata_end {
+            let (Some(code), Some(len)) = (read_u16(message, opt), read_u16(message, opt + 2))
+            else {
+                info.client_specific = true;
+                return false;
+            };
+            let next = match opt.checked_add(4).and_then(|v| v.checked_add(len as usize)) {
+                Some(n) if n <= rdata_end => n,
+                _ => {
+                    info.client_specific = true;
+                    return false;
+                }
+            };
+            // 8 = ECS, 10 = Cookie. Padding (12) stays cacheable.
+            if code == 8 || code == 10 {
+                info.client_specific = true;
+            }
+            opt = next;
+        }
+        true
+    });
+    if parsed.is_none() {
+        info.client_specific = true;
     }
-    client_specific
+    info
+}
+
+pub fn has_client_specific_edns(message: &[u8]) -> bool {
+    edns_info(message).client_specific
 }
 
 /// Validate the parts of a request we refuse to proxy.
@@ -606,6 +703,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_forward_and_self_compression_pointers() {
+        let mut raw = vec![0u8; 16];
+        raw[4..6].copy_from_slice(&1u16.to_be_bytes());
+        raw[12] = 0xC0;
+        raw[13] = 0x0C; // points to itself
+        assert!(parse_request(&raw).is_none());
+
+        raw[13] = 0x0E; // forward pointer
+        assert!(parse_request(&raw).is_none());
+    }
+
+    #[test]
     fn sinkhole_answers_zero_addresses() {
         let request = parse_request(&query("ads.example.com", qtype::A)).unwrap();
         let reply = sinkhole_reply(&request, 60);
@@ -632,6 +741,56 @@ mod tests {
         assert_eq!(answer_ttl(&reply), Some(200));
         age_message(&mut reply, 400);
         assert_eq!(answer_ttl(&reply), Some(0), "TTL never goes below zero");
+    }
+
+    #[test]
+    fn answer_helpers_ignore_authority_and_additional_glue() {
+        let request = parse_request(&query("a.example", qtype::A)).unwrap();
+        let mut reply = address_reply(&request, qtype::A, &[1, 2, 3, 4], 300);
+        set_counts(&mut reply, 1, 0, 1);
+        reply.extend_from_slice(&encode_name("ns1.example"));
+        write_u16(&mut reply, qtype::A);
+        write_u16(&mut reply, 1);
+        write_u32(&mut reply, 0); // additional glue TTL=0 must not affect answer_ttl
+        write_u16(&mut reply, 4);
+        reply.extend_from_slice(&[9, 9, 9, 9]);
+        assert_eq!(answer_ttl(&reply), Some(300));
+        assert_eq!(
+            a_record_addresses(&reply),
+            vec![std::net::Ipv4Addr::new(1, 2, 3, 4)]
+        );
+    }
+
+    #[test]
+    fn negative_ttl_rejects_short_soa_rdata() {
+        let request = parse_request(&query("missing.example", qtype::A)).unwrap();
+        let mut reply = error_reply(&request, rcode::NXDOMAIN);
+        set_counts(&mut reply, 0, 1, 0);
+        reply.extend_from_slice(&COMPRESSION_PTR_QNAME);
+        write_u16(&mut reply, qtype::SOA);
+        write_u16(&mut reply, 1);
+        write_u32(&mut reply, 120);
+        write_u16(&mut reply, 8); // invalid: shorter than 20 bytes
+        reply.extend_from_slice(&[0u8; 8]);
+        assert_eq!(negative_ttl(&reply), None);
+    }
+
+    #[test]
+    fn edns_info_parses_do_bit_and_ecs() {
+        let mut raw = query("example.com", qtype::A);
+        raw[10..12].copy_from_slice(&1u16.to_be_bytes());
+        raw.push(0); // root owner
+        write_u16(&mut raw, qtype::OPT);
+        write_u16(&mut raw, 4096);
+        write_u32(&mut raw, 0x0000_8000); // DO=1
+        write_u16(&mut raw, 8);
+        write_u16(&mut raw, 8); // ECS option code
+        write_u16(&mut raw, 4);
+        raw.extend_from_slice(&[0, 1, 24, 0]);
+        let info = edns_info(&raw);
+        assert!(info.has_opt);
+        assert!(info.do_bit);
+        assert!(info.client_specific);
     }
 
     #[test]

@@ -22,7 +22,7 @@ body:
       options:
         - "Installed Mode (%LOCALAPPDATA%\\BlockAds Desktop)"
         - "Portable Mode (data/ folder alongside executable)"
-        - "Development Mode (wails dev)"
+        - "Development Mode (npx --prefix frontend tauri dev)"
     validations:
       required: true
   - type: textarea

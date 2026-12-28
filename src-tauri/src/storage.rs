@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::util::{canonical_domain, now_rfc3339};
 
-pub const DB_FILE: &str = "blockads.db";
+static NEXT_RULE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+const DB_FILE: &str = "blockads.db";
 const LOG_RETENTION: i64 = 20_000;
+const LOG_PRUNE_SLACK: i64 = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -324,8 +327,9 @@ impl Store {
         {
             return Err(format!("A rule for {domain} already exists."));
         }
+        let seq = NEXT_RULE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let rule = CustomRule {
-            id: format!("rule-{}", crate::util::unix_now_millis()),
+            id: format!("rule-{}-{seq}", crate::util::unix_now_millis()),
             domain,
             action,
             enabled: true,
@@ -595,6 +599,13 @@ impl Store {
                 params![subscription_id, checksum, content, rule_count, now_rfc3339()],
             )
             .map_err(|e| e.to_string())?;
+        // Remove superseded snapshots so repeated refreshes do not bloat SQLite.
+        self.conn
+            .execute(
+                "DELETE FROM filter_snapshots WHERE subscription_id = ?1 AND checksum != ?2",
+                params![subscription_id, checksum],
+            )
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -636,11 +647,16 @@ impl Store {
                 .map_err(|e| e.to_string())?;
             }
         }
-        tx.execute(
-            "DELETE FROM query_events WHERE id NOT IN (SELECT id FROM query_events ORDER BY timestamp DESC LIMIT ?1)",
-            params![LOG_RETENTION],
-        )
-        .map_err(|e| e.to_string())?;
+        let row_count: i64 = tx
+            .query_row("SELECT COUNT(*) FROM query_events", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if row_count > LOG_RETENTION + LOG_PRUNE_SLACK {
+            tx.execute(
+                "DELETE FROM query_events WHERE id NOT IN (SELECT id FROM query_events ORDER BY timestamp DESC LIMIT ?1)",
+                params![LOG_RETENTION],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -810,7 +826,7 @@ pub fn collect_rules(
         };
         let parsed = crate::filter::parse_filter_list(
             std::io::Cursor::new(content),
-            crate::filter::Format::Auto,
+            crate::filter::Format::parse(&sub.format),
         );
         for rule in parsed.rules {
             out.push((rule.domain, rule.action, sub.name.clone()));
@@ -844,6 +860,90 @@ mod tests {
             .insert_rule("ads.example.com", "block", "dup")
             .is_err());
         assert_eq!(store.rules().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_snapshot_prunes_superseded_content() {
+        let dir =
+            std::env::temp_dir().join(format!("blockads-snap-{}", crate::util::unix_now_millis()));
+        let store = Store::open(&dir).unwrap();
+        let sub = Subscription {
+            id: "sub-1".into(),
+            name: "Test".into(),
+            source_url: "https://example.com/list.txt".into(),
+            enabled: true,
+            format: "hosts".into(),
+            etag: String::new(),
+            last_modified: String::new(),
+            last_attempt_at: String::new(),
+            last_success_at: String::new(),
+            last_status: "ok".into(),
+            last_error: String::new(),
+            content_checksum: "sum1".into(),
+            rule_count: 1,
+            description: String::new(),
+            category: "General".into(),
+        };
+        store.insert_subscription(&sub).unwrap();
+        store
+            .save_snapshot("sub-1", "sum1", "0.0.0.0 a.example\n", 1)
+            .unwrap();
+        store
+            .save_snapshot("sub-1", "sum2", "0.0.0.0 b.example\n", 1)
+            .unwrap();
+        let count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM filter_snapshots WHERE subscription_id = 'sub-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            store.snapshot("sub-1").unwrap().as_deref(),
+            Some("0.0.0.0 b.example\n")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_aggregates_recent_utc_entries() {
+        let dir =
+            std::env::temp_dir().join(format!("blockads-hist-{}", crate::util::unix_now_millis()));
+        let mut store = Store::open(&dir).unwrap();
+        let now = now_rfc3339();
+        store
+            .insert_log_entries(&[
+                LogEntry {
+                    id: "1".into(),
+                    timestamp: now.clone(),
+                    domain: "a.example".into(),
+                    client_ip: "127.0.0.1".into(),
+                    query_type: "A".into(),
+                    status: "BLOCKED".into(),
+                    upstream_latency_ms: 0,
+                    filter_rule: "a.example".into(),
+                    reason: "blocked".into(),
+                },
+                LogEntry {
+                    id: "2".into(),
+                    timestamp: now,
+                    domain: "b.example".into(),
+                    client_ip: "127.0.0.1".into(),
+                    query_type: "A".into(),
+                    status: "ALLOWED".into(),
+                    upstream_latency_ms: 12,
+                    filter_rule: String::new(),
+                    reason: "allowed".into(),
+                },
+            ])
+            .unwrap();
+        let buckets = store.history(24).unwrap();
+        assert_eq!(buckets.len(), 24);
+        assert_eq!(buckets.iter().map(|b| b.total).sum::<i64>(), 2);
+        assert_eq!(buckets.iter().map(|b| b.blocked).sum::<i64>(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

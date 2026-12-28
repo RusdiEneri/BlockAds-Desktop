@@ -1,4 +1,6 @@
-# BlockAds Desktop — Threat Model & Security Posture
+# BlockAds Desktop: Threat Model & Security Posture
+
+> Note: This document reflects the original Go/Wails v2 security review. The current Rust/Tauri v2 implementation in `src-tauri/` keeps these invariants; see [`SECURITY.md`](../SECURITY.md) for the live summary.
 
 ## 1. System Threat Landscape
 

@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NeoCard } from '../../components/NeoCard';
 import { NeoBadge } from '../../components/NeoBadge';
 import { NeoButton } from '../../components/NeoButton';
@@ -19,28 +19,33 @@ export function QueryLogView({ feed }: QueryLogViewProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const latestEventId = feed[0]?.id ?? 0;
+
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
-    ipc
-      .getQueryLog(domain, status, 200, 0)
-      .then((result) => {
-        if (cancelled) return;
-        setEntries(result.entries);
-        setTotal(result.total);
-        setError(null);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setError(errorMessage(err));
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    const timer = setTimeout(() => {
+      setLoading(true);
+      ipc
+        .getQueryLog(domain, status, 200, 0)
+        .then((result) => {
+          if (cancelled) return;
+          setEntries(result.entries);
+          setTotal(result.total);
+          setError(null);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setError(errorMessage(err));
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }, 350);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [domain, status, feed.length]);
+  }, [domain, status, latestEventId]);
 
   async function clearLog() {
     try {
@@ -74,7 +79,7 @@ export function QueryLogView({ feed }: QueryLogViewProps) {
               value={domain}
               onChange={(event) => setDomain(event.target.value)}
               placeholder="analytics"
-              className="w-full rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#6e7681] focus:border-[#39d353]"
+              className="w-full rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#8b949e] focus:border-[#39d353]"
             />
           </div>
           <fieldset>

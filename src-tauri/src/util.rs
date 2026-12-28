@@ -12,11 +12,14 @@ pub fn now_rfc3339() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
-/// "HH:MM:SS" in local time for the live query feed.
+/// "HH:MM:SS" in local time for the live query feed, falling back to UTC.
 pub fn clock_hms(unix_secs: i64) -> String {
-    let Ok(ts) = OffsetDateTime::from_unix_timestamp(unix_secs) else {
+    let Ok(utc) = OffsetDateTime::from_unix_timestamp(unix_secs) else {
         return "--:--:--".to_string();
     };
+    let ts = time::UtcOffset::current_local_offset()
+        .map(|offset| utc.to_offset(offset))
+        .unwrap_or(utc);
     format!("{:02}:{:02}:{:02}", ts.hour(), ts.minute(), ts.second())
 }
 
@@ -43,8 +46,8 @@ pub fn canonical_domain(raw: &str) -> String {
     trimmed.to_ascii_lowercase()
 }
 
-/// Reject anything that is not a plain hostname. Mirrors the Go validator:
-/// no scheme, no path, no port, no wildcard, at most 253 bytes.
+/// Reject anything that is not a plain hostname: no scheme, no path, no port,
+/// no wildcard, at most 253 bytes.
 pub fn validate_domain(raw: &str) -> std::result::Result<String, String> {
     let d = canonical_domain(raw);
     if d.is_empty() {

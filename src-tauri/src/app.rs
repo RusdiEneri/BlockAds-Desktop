@@ -3,7 +3,7 @@
 //! One `AppState` owns the engine handles; every command returns plain serde
 //! data so the React layer stays a thin view.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,11 +16,18 @@ use crate::catalog::{self, CatalogItem, Preview, SafeSearchProvider};
 use crate::dns::rewrite::{Rewriter, Rule};
 use crate::dns::server::Listener;
 use crate::dns::{QueryEvent, Resolver};
-use crate::filter::Matcher;
+use crate::filter::{Action, Format, Matcher};
 use crate::platform::{self, StartupStatus};
 use crate::storage::{self, CustomRule, LogEntry, Settings, Store, Subscription};
-use crate::upstream::DoHResolver;
+use crate::upstream::{self, DoHResolver, FetchOutcome};
 use crate::util;
+
+static NEXT_SUB_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct CachedSubRules {
+    checksum: String,
+    rules: Vec<(String, Action)>,
+}
 
 pub struct AppState {
     core: RwLock<Core>,
@@ -28,10 +35,12 @@ pub struct AppState {
     db: Arc<Mutex<Store>>,
     feed: Arc<Mutex<VecDeque<LiveEvent>>>,
     log_queue: Arc<Mutex<Vec<LogEntry>>>,
+    sub_cache: Mutex<HashMap<String, CachedSubRules>>,
     armed: AtomicBool,
     last_error: RwLock<Option<String>>,
     started_at: Instant,
     listener: Mutex<Option<Listener>>,
+    listener_v6: Mutex<Option<Listener>>,
     loop_running: Arc<AtomicBool>,
     peak_qps: AtomicU64,
     qps_snapshot: Mutex<(u64, f64)>,
@@ -196,6 +205,7 @@ impl AppState {
         let store = Store::open(&data_dir)?;
         let settings = store.settings()?;
         let engine = Arc::new(Resolver::new(settings.cache_size.max(64) as usize));
+        engine.set_cache_enabled(settings.cache_enabled);
 
         let state = Self {
             core: RwLock::new(Core {
@@ -209,10 +219,12 @@ impl AppState {
             db: Arc::new(Mutex::new(store)),
             feed: Arc::new(Mutex::new(VecDeque::with_capacity(200))),
             log_queue: Arc::new(Mutex::new(Vec::new())),
+            sub_cache: Mutex::new(HashMap::new()),
             armed: AtomicBool::new(false),
             last_error: RwLock::new(None),
             started_at: Instant::now(),
             listener: Mutex::new(None),
+            listener_v6: Mutex::new(None),
             loop_running: Arc::new(AtomicBool::new(true)),
             peak_qps: AtomicU64::new(0),
             qps_snapshot: Mutex::new((0, 0.0)),
@@ -256,7 +268,7 @@ impl AppState {
                 let mut queue = queue.lock();
                 if queue.len() < 4_096 {
                     queue.push(LogEntry {
-                        id: format!("{}-{}", event.id, event.domain),
+                        id: format!("{}-{}", util::unix_now_millis(), event.id),
                         timestamp: event.timestamp.clone(),
                         domain: event.domain.clone(),
                         client_ip: event.client_ip.clone(),
@@ -297,11 +309,79 @@ impl AppState {
         });
     }
 
+    fn flush_logs(&self) {
+        let batch: Vec<LogEntry> = {
+            let mut queue = self.log_queue.lock();
+            if queue.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *queue)
+        };
+        let _ = self.db.lock().insert_log_entries(&batch);
+    }
+
     fn rebuild_index(&self) -> Result<(), String> {
-        let core = self.core.read();
-        let store = self.db.lock();
-        let collected = storage::collect_rules(&core.custom_rules, &core.subscriptions, &store);
-        drop(store);
+        let (custom_rules, subscriptions) = {
+            let core = self.core.read();
+            (core.custom_rules.clone(), core.subscriptions.clone())
+        };
+        let mut collected: Vec<(String, Action, String)> = Vec::new();
+        for rule in custom_rules.iter().filter(|r| r.enabled) {
+            let action = if rule.action.eq_ignore_ascii_case("ALLOW") {
+                Action::Allow
+            } else {
+                Action::Block
+            };
+            collected.push((
+                util::canonical_domain(&rule.domain),
+                action,
+                "custom".to_string(),
+            ));
+        }
+
+        let mut cache = self.sub_cache.lock();
+        let active_ids: std::collections::HashSet<&str> = subscriptions
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id.as_str())
+            .collect();
+        cache.retain(|id, _| active_ids.contains(id.as_str()));
+
+        for sub in subscriptions.iter().filter(|s| s.enabled) {
+            let needs_parse = cache
+                .get(&sub.id)
+                .map(|c| c.checksum != sub.content_checksum || sub.content_checksum.is_empty())
+                .unwrap_or(true);
+            if needs_parse {
+                let snapshot = self.db.lock().snapshot(&sub.id).ok().flatten();
+                let Some(content) = snapshot else {
+                    continue;
+                };
+                let parsed = crate::filter::parse_filter_list(
+                    std::io::Cursor::new(content),
+                    Format::parse(&sub.format),
+                );
+                let rules = parsed
+                    .rules
+                    .into_iter()
+                    .map(|r| (r.domain, r.action))
+                    .collect();
+                cache.insert(
+                    sub.id.clone(),
+                    CachedSubRules {
+                        checksum: sub.content_checksum.clone(),
+                        rules,
+                    },
+                );
+            }
+            if let Some(cached) = cache.get(&sub.id) {
+                for (domain, action) in &cached.rules {
+                    collected.push((domain.clone(), *action, sub.name.clone()));
+                }
+            }
+        }
+        drop(cache);
+
         let matcher = Matcher::from_rules(
             collected
                 .iter()
@@ -313,8 +393,9 @@ impl AppState {
 
     fn rebuild_rewrites(&self) {
         let core = self.core.read();
-        let mut rules = core.rewrites.clone();
-        rules.extend(catalog::providers_to_rules(&core.safe_search));
+        // SafeSearch goes in first so explicit user rewrites always take precedence.
+        let mut rules = catalog::providers_to_rules(&core.safe_search);
+        rules.extend(core.rewrites.clone());
         self.engine.set_rewriter(Arc::new(Rewriter::build(&rules)));
     }
 
@@ -348,7 +429,7 @@ impl AppState {
             .unwrap_or_else(|| "-".to_string());
         drop(listener);
         let armed = self.armed.load(Ordering::Relaxed);
-        let system_dns = core.settings.system_dns_integrated;
+        let system_dns = armed && core.settings.system_dns_integrated;
         let message = if !running {
             "The DNS listener is not running. Restart the app to rebind it.".to_string()
         } else if !armed {
@@ -393,11 +474,22 @@ impl AppState {
             .or_else(|_| Listener::bind(Arc::clone(&self.engine), false, 0));
         match attempt {
             Ok(listener) => {
+                let port = listener.port();
+                let mut v6_slot = self.listener_v6.lock();
+                if v6_slot.is_none() {
+                    if let Ok(v6) = Listener::bind(Arc::clone(&self.engine), true, port) {
+                        *v6_slot = Some(v6);
+                    }
+                }
                 *slot = Some(listener);
                 Ok(())
             }
             Err(err) => Err(format!("Could not start the DNS listener: {err}")),
         }
+    }
+
+    fn ipv6_bound(&self) -> bool {
+        self.listener_v6.lock().is_some()
     }
 
     fn listener_is_standard(&self) -> bool {
@@ -471,22 +563,34 @@ fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, Str
         .cloned()
         .ok_or_else(|| "Filter list not found.".to_string())?;
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut request = client.get(&subscription.source_url);
-    if !subscription.etag.is_empty() {
-        request = request.header("If-None-Match", &subscription.etag);
-    }
-    if !subscription.last_modified.is_empty() {
-        request = request.header("If-Modified-Since", &subscription.last_modified);
-    }
-    let response = match request.send() {
-        Ok(response) => response,
-        Err(err) => {
-            let message = format!("Download failed: {err}");
+    let outcome = upstream::fetch_https_limited(
+        &subscription.source_url,
+        Some(&subscription.etag),
+        Some(&subscription.last_modified),
+        Duration::from_secs(30),
+    );
+    let (body, etag, last_modified) = match outcome {
+        Ok(FetchOutcome::NotModified) => {
+            state.db.lock().update_subscription_state(
+                id,
+                storage::SubscriptionPatch {
+                    status: Some("ok"),
+                    ..Default::default()
+                },
+            )?;
+            return Ok(UpdateResult {
+                subscription_id: id.to_string(),
+                status: "unchanged".into(),
+                rule_count: subscription.rule_count,
+                message: "The server reported no changes.".into(),
+            });
+        }
+        Ok(FetchOutcome::Body {
+            body,
+            etag,
+            last_modified,
+        }) => (body, etag, last_modified),
+        Err(message) => {
             let _ = state.db.lock().update_subscription_state(
                 id,
                 storage::SubscriptionPatch {
@@ -499,62 +603,9 @@ fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, Str
         }
     };
 
-    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-        state.db.lock().update_subscription_state(
-            id,
-            storage::SubscriptionPatch {
-                status: Some("ok"),
-                ..Default::default()
-            },
-        )?;
-        return Ok(UpdateResult {
-            subscription_id: id.to_string(),
-            status: "unchanged".into(),
-            rule_count: subscription.rule_count,
-            message: "The server reported no changes.".into(),
-        });
-    }
-    if !response.status().is_success() {
-        let message = format!("The server answered HTTP {}.", response.status().as_u16());
-        state.db.lock().update_subscription_state(
-            id,
-            storage::SubscriptionPatch {
-                status: Some("error"),
-                error: Some(&message),
-                ..Default::default()
-            },
-        )?;
-        return Err(message);
-    }
-    let etag = response
-        .headers()
-        .get("ETag")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let last_modified = response
-        .headers()
-        .get("Last-Modified")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let body = response.text().map_err(|e| e.to_string())?;
-    let lowered = body.trim_start().to_ascii_lowercase();
-    if lowered.starts_with("<!doctype html") || lowered.starts_with("<html") {
-        let message = "The source returned an HTML page, not a filter list.".to_string();
-        state.db.lock().update_subscription_state(
-            id,
-            storage::SubscriptionPatch {
-                status: Some("error"),
-                error: Some(&message),
-                ..Default::default()
-            },
-        )?;
-        return Err(message);
-    }
     let parsed = crate::filter::parse_filter_list(
         std::io::Cursor::new(&body),
-        crate::filter::Format::parse(&subscription.format),
+        Format::parse(&subscription.format),
     );
     if parsed.rules.is_empty() {
         let message = "The downloaded list contained no usable domains.".to_string();
@@ -568,8 +619,13 @@ fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, Str
         )?;
         return Err(message);
     }
-    let checksum = crate::upstream::sha256_hex(body.as_bytes());
+    let checksum = upstream::sha256_hex(body.as_bytes());
     let rule_count = parsed.rules.len() as i64;
+    let cached_rules: Vec<(String, Action)> = parsed
+        .rules
+        .into_iter()
+        .map(|r| (r.domain, r.action))
+        .collect();
     {
         let db = state.db.lock();
         db.save_snapshot(id, &checksum, &body, rule_count)?;
@@ -586,8 +642,16 @@ fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, Str
             },
         )?;
     }
+    state.sub_cache.lock().insert(
+        id.to_string(),
+        CachedSubRules {
+            checksum: checksum.clone(),
+            rules: cached_rules,
+        },
+    );
     {
         let mut core = state.core.write();
+        let now = util::now_rfc3339();
         for sub in core.subscriptions.iter_mut() {
             if sub.id == id {
                 sub.last_status = "ok".into();
@@ -596,8 +660,8 @@ fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, Str
                 sub.last_modified = last_modified.clone();
                 sub.content_checksum = checksum.clone();
                 sub.rule_count = rule_count;
-                sub.last_success_at = util::now_rfc3339();
-                sub.last_attempt_at = util::now_rfc3339();
+                sub.last_success_at = now.clone();
+                sub.last_attempt_at = now.clone();
             }
         }
     }
@@ -610,12 +674,8 @@ fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, Str
     })
 }
 
-// ---------------------------------------------------------------------------
-// Tauri commands
-// ---------------------------------------------------------------------------
-
 #[tauri::command]
-pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
+pub fn get_app_info(state: State<'_, Arc<AppState>>) -> AppInfo {
     let db = state.db.lock();
     AppInfo {
         name: "BlockAds Desktop".into(),
@@ -630,51 +690,60 @@ pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
 }
 
 #[tauri::command]
-pub fn get_protection_status(state: State<'_, AppState>) -> ProtectionStatus {
+pub fn get_protection_status(state: State<'_, Arc<AppState>>) -> ProtectionStatus {
     state.protection_status()
 }
 
 #[tauri::command]
-pub fn set_protection(
-    state: State<'_, AppState>,
+pub async fn set_protection(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<ProtectionStatus, String> {
-    state.ensure_listener()?;
+    let state = Arc::clone(state.inner());
+    let status = tauri::async_runtime::spawn_blocking(move || -> Result<ProtectionStatus, String> {
+        state.ensure_listener()?;
 
-    if enabled && !state.listener_is_standard() {
-        // Windows adapter DNS can only point at port 53. Claiming system
-        // coverage while listening elsewhere would be a false promise.
-        state.armed.store(true, Ordering::Relaxed);
-        state.engine.set_filtering_enabled(true);
-        let mut status = state.protection_status();
-        status.message = "Port 53 is busy, so the engine is filtering on a loopback port only. Free port 53 (another DNS service is running) and reconnect to cover Windows traffic.".to_string();
-        return Ok(status);
-    }
+        if enabled && !state.listener_is_standard() {
+            state.armed.store(true, Ordering::Relaxed);
+            state.engine.set_filtering_enabled(true);
+            let mut status = state.protection_status();
+            status.message = "Port 53 is busy, so the engine is filtering on a loopback port only. Free port 53 (another DNS service is running) and reconnect to cover Windows traffic.".to_string();
+            return Ok(status);
+        }
 
-    state.armed.store(enabled, Ordering::Relaxed);
-    state.engine.set_filtering_enabled(enabled);
+        state.armed.store(enabled, Ordering::Relaxed);
+        state.engine.set_filtering_enabled(enabled);
 
-    let outcome = if enabled {
-        platform::apply_system_dns()
-    } else {
-        platform::restore_system_dns()
-    };
-    let mut settings = state.core.read().settings.clone();
-    settings.system_dns_integrated = enabled && outcome.is_ok();
-    state.persist_settings(&settings)?;
-    state.core.write().settings = settings;
+        let was_integrated = state.core.read().settings.system_dns_integrated;
+        let outcome = if enabled {
+            platform::apply_system_dns(state.ipv6_bound())
+        } else if was_integrated {
+            platform::restore_system_dns()
+        } else {
+            Ok("System DNS was already untouched.".into())
+        };
+        let mut settings = state.core.read().settings.clone();
+        settings.system_dns_integrated = enabled && outcome.is_ok();
+        state.persist_settings(&settings)?;
+        state.core.write().settings = settings;
 
-    if let Err(message) = outcome {
-        *state.last_error.write() = Some(message.clone());
-        let mut status = state.protection_status();
-        status.message = format!("{} {}", status.message, message);
-        return Ok(status);
-    }
-    Ok(state.protection_status())
+        if let Err(message) = outcome {
+            *state.last_error.write() = Some(message.clone());
+            let mut status = state.protection_status();
+            status.message = format!("{} {}", status.message, message);
+            return Ok(status);
+        }
+        Ok(state.protection_status())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("protection:changed", &status);
+    Ok(status)
 }
 
 #[tauri::command]
-pub fn get_telemetry(state: State<'_, AppState>) -> TelemetryStats {
+pub fn get_telemetry(state: State<'_, Arc<AppState>>) -> TelemetryStats {
     let counters = state.engine.counters();
     let total = counters.total.load(Ordering::Relaxed) as i64;
     let blocked = counters.blocked.load(Ordering::Relaxed) as i64;
@@ -726,13 +795,13 @@ pub fn get_telemetry(state: State<'_, AppState>) -> TelemetryStats {
 }
 
 #[tauri::command]
-pub fn get_live_feed(state: State<'_, AppState>) -> Vec<LiveEvent> {
+pub fn get_live_feed(state: State<'_, Arc<AppState>>) -> Vec<LiveEvent> {
     state.feed.lock().iter().cloned().collect()
 }
 
 #[tauri::command]
 pub fn get_query_log(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     domain: String,
     status: String,
     limit: i64,
@@ -744,52 +813,57 @@ pub fn get_query_log(
 }
 
 #[tauri::command]
-pub fn clear_query_log(state: State<'_, AppState>) -> Result<(), String> {
+pub fn clear_query_log(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     state.db.lock().clear_query_log()
 }
 
 #[tauri::command]
 pub fn get_history(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     hours: i64,
 ) -> Result<Vec<storage::HistoryBucket>, String> {
     state.db.lock().history(hours)
 }
 
 #[tauri::command]
-pub fn simulate_query(
-    state: State<'_, AppState>,
+pub async fn simulate_query(
+    state: State<'_, Arc<AppState>>,
     domain: String,
     query_type: String,
 ) -> Result<serde_json::Value, String> {
-    let domain = util::validate_domain(&domain)?;
-    let qtype = match query_type.to_ascii_uppercase().as_str() {
-        "AAAA" => crate::dns::proto::qtype::AAAA,
-        "HTTPS" => crate::dns::proto::qtype::HTTPS,
-        "CNAME" => crate::dns::proto::qtype::CNAME,
-        _ => crate::dns::proto::qtype::A,
-    };
-    let mut query = Vec::new();
-    let id = (util::unix_now_millis() & 0xFFFF) as u16;
-    query.extend_from_slice(&id.to_be_bytes());
-    query.extend_from_slice(&0x0100u16.to_be_bytes());
-    query.extend_from_slice(&1u16.to_be_bytes());
-    query.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
-    query.extend_from_slice(&crate::dns::proto::encode_name(&domain));
-    query.extend_from_slice(&qtype.to_be_bytes());
-    query.extend_from_slice(&1u16.to_be_bytes());
-    let reply = state.engine.handle(&query, "127.0.0.1 (probe)", "UDP");
-    let rcode = reply.first().map(|_| reply[3] & 0x0F).unwrap_or(3);
-    Ok(serde_json::json!({
-        "domain": domain,
-        "verdict": state.engine.explain(&domain),
-        "rcode": rcode,
-        "answerBytes": reply.len(),
-    }))
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let domain = util::validate_domain(&domain)?;
+        let qtype = match query_type.to_ascii_uppercase().as_str() {
+            "AAAA" => crate::dns::proto::qtype::AAAA,
+            "HTTPS" => crate::dns::proto::qtype::HTTPS,
+            "CNAME" => crate::dns::proto::qtype::CNAME,
+            _ => crate::dns::proto::qtype::A,
+        };
+        let mut query = Vec::new();
+        let id = (util::unix_now_millis() & 0xFFFF) as u16;
+        query.extend_from_slice(&id.to_be_bytes());
+        query.extend_from_slice(&0x0100u16.to_be_bytes());
+        query.extend_from_slice(&1u16.to_be_bytes());
+        query.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        query.extend_from_slice(&crate::dns::proto::encode_name(&domain));
+        query.extend_from_slice(&qtype.to_be_bytes());
+        query.extend_from_slice(&1u16.to_be_bytes());
+        let reply = state.engine.handle(&query, "127.0.0.1 (probe)", "UDP");
+        let rcode = reply.get(3).map(|b| b & 0x0F).unwrap_or(3);
+        Ok(serde_json::json!({
+            "domain": domain,
+            "verdict": state.engine.explain(&domain),
+            "rcode": rcode,
+            "answerBytes": reply.len(),
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn get_filter_lists(state: State<'_, AppState>) -> Vec<FilterList> {
+pub fn get_filter_lists(state: State<'_, Arc<AppState>>) -> Vec<FilterList> {
     state
         .core
         .read()
@@ -800,13 +874,13 @@ pub fn get_filter_lists(state: State<'_, AppState>) -> Vec<FilterList> {
 }
 
 #[tauri::command]
-pub fn get_catalog(state: State<'_, AppState>) -> Vec<CatalogRow> {
+pub fn get_catalog(state: State<'_, Arc<AppState>>) -> Vec<CatalogRow> {
     catalog_rows(&state)
 }
 
 #[tauri::command]
 pub fn toggle_filter_list(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     id: String,
     enabled: bool,
 ) -> Result<Vec<FilterList>, String> {
@@ -831,48 +905,62 @@ pub fn toggle_filter_list(
 
 #[tauri::command]
 pub fn delete_filter_list(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<Vec<FilterList>, String> {
     state.db.lock().delete_subscription(&id)?;
+    state.sub_cache.lock().remove(&id);
     state.core.write().subscriptions.retain(|s| s.id != id);
     state.rebuild_index()?;
     Ok(get_filter_lists(state))
 }
 
 #[tauri::command]
-pub fn refresh_filter(state: State<'_, AppState>, id: String) -> Result<UpdateResult, String> {
-    download_subscription(&state, &id)
+pub async fn refresh_filter(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<UpdateResult, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || download_subscription(&state, &id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn refresh_all_filters(state: State<'_, AppState>) -> Result<Vec<UpdateResult>, String> {
-    let ids: Vec<String> = state
-        .core
-        .read()
-        .subscriptions
-        .iter()
-        .filter(|s| s.enabled)
-        .map(|s| s.id.clone())
-        .collect();
-    let mut results = Vec::new();
-    for id in ids {
-        match download_subscription(&state, &id) {
-            Ok(result) => results.push(result),
-            Err(err) => results.push(UpdateResult {
-                subscription_id: id,
-                status: "error".into(),
-                rule_count: 0,
-                message: err,
-            }),
+pub async fn refresh_all_filters(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<UpdateResult>, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let ids: Vec<String> = state
+            .core
+            .read()
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id.clone())
+            .collect();
+        let mut results = Vec::new();
+        for id in ids {
+            match download_subscription(&state, &id) {
+                Ok(result) => results.push(result),
+                Err(err) => results.push(UpdateResult {
+                    subscription_id: id,
+                    status: "error".into(),
+                    rule_count: 0,
+                    message: err,
+                }),
+            }
         }
-    }
-    Ok(results)
+        Ok(results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn add_filter_subscription(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     name: String,
     source_url: String,
     format: String,
@@ -883,6 +971,9 @@ pub fn add_filter_subscription(
     let parsed = url::Url::parse(&normalized).map_err(|e| format!("Invalid URL: {e}"))?;
     if parsed.scheme() != "https" {
         return Err("Filter lists must be fetched over https.".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Filter URLs must not contain embedded credentials.".into());
     }
     if state
         .core
@@ -896,10 +987,11 @@ pub fn add_filter_subscription(
     let clean_name = if name.trim().is_empty() {
         parsed.host_str().unwrap_or("Custom filter").to_string()
     } else {
-        name.trim().to_string()
+        catalog::sanitize(&name, 80)
     };
+    let seq = NEXT_SUB_SEQ.fetch_add(1, Ordering::Relaxed);
     let subscription = Subscription {
-        id: format!("sub-{}", util::unix_now_millis()),
+        id: format!("sub-{}-{seq}", util::unix_now_millis()),
         name: clean_name,
         source_url: normalized,
         enabled: true,
@@ -916,11 +1008,11 @@ pub fn add_filter_subscription(
         last_error: String::new(),
         content_checksum: String::new(),
         rule_count: 0,
-        description,
+        description: catalog::sanitize(&description, 220),
         category: if category.trim().is_empty() {
             "Custom".into()
         } else {
-            category
+            catalog::sanitize(&category, 40)
         },
     };
     state.db.lock().insert_subscription(&subscription)?;
@@ -929,45 +1021,43 @@ pub fn add_filter_subscription(
 }
 
 #[tauri::command]
-pub fn preview_filter_url(state: State<'_, AppState>, url: String) -> Result<Preview, String> {
-    let normalized = catalog::normalize_url(&url);
-    let parsed = url::Url::parse(&normalized).map_err(|e| format!("Invalid URL: {e}"))?;
-    if parsed.scheme() != "https" {
-        return Err("Only https filter URLs are accepted.".into());
-    }
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let body = client
-        .get(&normalized)
-        .send()
-        .map_err(|e| format!("Download failed: {e}"))?
-        .text()
-        .map_err(|e| e.to_string())?;
-    let mut preview = catalog::extract_preview(&normalized, &body);
-    if let Some(existing) = state
-        .core
-        .read()
-        .subscriptions
-        .iter()
-        .find(|s| catalog::normalize_url(&s.source_url) == normalized)
-    {
-        preview.is_already_subscribed = true;
-        preview.existing_subscription = existing.name.clone();
-    }
-    Ok(preview)
+pub async fn preview_filter_url(
+    state: State<'_, Arc<AppState>>,
+    url: String,
+) -> Result<Preview, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let normalized = catalog::normalize_url(&url);
+        let outcome =
+            upstream::fetch_https_limited(&normalized, None, None, Duration::from_secs(20))?;
+        let FetchOutcome::Body { body, .. } = outcome else {
+            return Err("The server returned no content.".into());
+        };
+        let mut preview = catalog::extract_preview(&normalized, &body);
+        if let Some(existing) = state
+            .core
+            .read()
+            .subscriptions
+            .iter()
+            .find(|s| catalog::normalize_url(&s.source_url) == normalized)
+        {
+            preview.is_already_subscribed = true;
+            preview.existing_subscription = existing.name.clone();
+        }
+        Ok(preview)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn get_custom_rules(state: State<'_, AppState>) -> Vec<CustomRule> {
+pub fn get_custom_rules(state: State<'_, Arc<AppState>>) -> Vec<CustomRule> {
     state.core.read().custom_rules.clone()
 }
 
 #[tauri::command]
 pub fn add_custom_rule(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     domain: String,
     action: String,
     notes: String,
@@ -980,7 +1070,7 @@ pub fn add_custom_rule(
 
 #[tauri::command]
 pub fn update_custom_rule(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     id: String,
     action: String,
     notes: String,
@@ -1000,7 +1090,7 @@ pub fn update_custom_rule(
 
 #[tauri::command]
 pub fn toggle_custom_rule(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
@@ -1015,43 +1105,48 @@ pub fn toggle_custom_rule(
 }
 
 #[tauri::command]
-pub fn delete_custom_rule(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub fn delete_custom_rule(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
     state.db.lock().delete_rule(&id)?;
     state.core.write().custom_rules.retain(|r| r.id != id);
     state.rebuild_index()
 }
 
 #[tauri::command]
-pub fn get_settings(state: State<'_, AppState>) -> Settings {
+pub fn get_settings(state: State<'_, Arc<AppState>>) -> Settings {
     state.core.read().settings.clone()
 }
 
 #[tauri::command]
-pub fn update_upstream(
-    state: State<'_, AppState>,
+pub async fn update_upstream(
+    state: State<'_, Arc<AppState>>,
     url: String,
     bootstrap: String,
 ) -> Result<Settings, String> {
-    let validated = util::validate_doh_url(&url)?;
-    let mut settings = state.core.read().settings.clone();
-    settings.upstream_doh_url = validated;
-    if !bootstrap.trim().is_empty() {
-        settings.bootstrap_dns = bootstrap.trim().to_string();
-    }
-    state.persist_settings(&settings)?;
-    state.core.write().settings = settings.clone();
-    state.rebuild_upstream()?;
-    state.engine.flush();
-    Ok(settings)
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let validated = util::validate_doh_url(&url)?;
+        let mut settings = state.core.read().settings.clone();
+        settings.upstream_doh_url = validated;
+        if !bootstrap.trim().is_empty() {
+            settings.bootstrap_dns = bootstrap.trim().to_string();
+        }
+        state.persist_settings(&settings)?;
+        state.core.write().settings = settings.clone();
+        state.rebuild_upstream()?;
+        state.engine.flush();
+        Ok(settings)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn get_rewrites(state: State<'_, AppState>) -> Vec<Rule> {
+pub fn get_rewrites(state: State<'_, Arc<AppState>>) -> Vec<Rule> {
     state.core.read().rewrites.clone()
 }
 
 #[tauri::command]
-pub fn save_rewrite(state: State<'_, AppState>, rule: Rule) -> Result<Vec<Rule>, String> {
+pub fn save_rewrite(state: State<'_, Arc<AppState>>, rule: Rule) -> Result<Vec<Rule>, String> {
     state.db.lock().save_rewrite(&rule)?;
     {
         let mut core = state.core.write();
@@ -1073,7 +1168,7 @@ pub fn save_rewrite(state: State<'_, AppState>, rule: Rule) -> Result<Vec<Rule>,
 
 #[tauri::command]
 pub fn delete_rewrite(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     domain: String,
     record_type: String,
 ) -> Result<Vec<Rule>, String> {
@@ -1089,13 +1184,13 @@ pub fn delete_rewrite(
 }
 
 #[tauri::command]
-pub fn get_safe_search(state: State<'_, AppState>) -> Vec<SafeSearchRow> {
+pub fn get_safe_search(state: State<'_, Arc<AppState>>) -> Vec<SafeSearchRow> {
     safe_search_rows(&state)
 }
 
 #[tauri::command]
 pub fn toggle_safe_search(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     provider_id: String,
     enabled: bool,
 ) -> Result<Vec<SafeSearchRow>, String> {
@@ -1129,7 +1224,7 @@ pub fn get_startup_status() -> StartupStatus {
 
 #[tauri::command]
 pub fn set_start_with_windows(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<StartupStatus, String> {
     let status = platform::set_startup(enabled)?;
@@ -1141,15 +1236,21 @@ pub fn set_start_with_windows(
 }
 
 #[tauri::command]
-pub fn run_diagnostics(state: State<'_, AppState>) -> Vec<DiagnosticCheck> {
+pub fn run_diagnostics(state: State<'_, Arc<AppState>>) -> Vec<DiagnosticCheck> {
     let mut checks = Vec::new();
     let port = state.listener.lock().as_ref().map(|l| l.port());
+    let has_v6 = state.ipv6_bound();
     checks.push(DiagnosticCheck {
         name: "Loopback listener".into(),
         category: "Engine".into(),
         status: if port.is_some() { "PASS" } else { "FAIL" }.into(),
         details: match port {
-            Some(port) => format!("UDP and TCP are serving on 127.0.0.1:{port}."),
+            Some(port) if has_v6 => {
+                format!("UDP and TCP are serving on 127.0.0.1:{port} and [::1]:{port}.")
+            }
+            Some(port) => {
+                format!("UDP and TCP are serving on 127.0.0.1:{port} (IPv6 loopback unavailable).")
+            }
             None => "No listener is bound. Restart the app to rebind it.".into(),
         },
     });
@@ -1188,17 +1289,15 @@ pub fn run_diagnostics(state: State<'_, AppState>) -> Vec<DiagnosticCheck> {
         },
     });
 
+    let system_dns = state.protection_status().system_dns;
     checks.push(DiagnosticCheck {
         name: "System wide DNS".into(),
         category: "Windows".into(),
-        status: if state.armed.load(Ordering::Relaxed) {
-            "PASS"
-        } else {
-            "INFO"
-        }
-        .into(),
-        details: if platform::is_elevated() {
-            "Running elevated: adapter DNS changes are permitted.".into()
+        status: if system_dns { "PASS" } else { "INFO" }.into(),
+        details: if system_dns {
+            "Windows adapters are routed through BlockAds.".into()
+        } else if platform::is_elevated() {
+            "Running elevated: adapter DNS changes are permitted when protection is enabled.".into()
         } else {
             "Not elevated: Windows will refuse adapter DNS changes until the app runs as administrator."
                 .to_string()
@@ -1218,13 +1317,12 @@ pub fn run_diagnostics(state: State<'_, AppState>) -> Vec<DiagnosticCheck> {
     checks
 }
 
-/// Tray, windows and state wiring. `main.rs` stays a three line entry point.
+/// Tray, windows and state wiring.
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let handle = app.handle().clone();
-            let state = AppState::bootstrap(&handle)?;
+            let state = Arc::new(AppState::bootstrap(&handle)?);
             state.ensure_listener()?;
             app.manage(state);
             build_tray(&handle)?;
@@ -1301,17 +1399,30 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             "pause" => {
-                if let Some(state) = app.try_state::<AppState>() {
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
                     state.engine.set_filtering_enabled(false);
                     state.armed.store(false, Ordering::Relaxed);
-                    let _ = platform::restore_system_dns();
+                    if state.core.read().settings.system_dns_integrated {
+                        let _ = platform::restore_system_dns();
+                        let mut settings = state.core.read().settings.clone();
+                        settings.system_dns_integrated = false;
+                        let _ = state.persist_settings(&settings);
+                        state.core.write().settings = settings;
+                    }
                     let _ = app.emit("protection:changed", state.protection_status());
                 }
             }
             "quit" => {
-                if let Some(state) = app.try_state::<AppState>() {
-                    let _ = platform::restore_system_dns();
+                if let Some(state) = app.try_state::<Arc<AppState>>() {
+                    if state.core.read().settings.system_dns_integrated {
+                        let _ = platform::restore_system_dns();
+                        let mut settings = state.core.read().settings.clone();
+                        settings.system_dns_integrated = false;
+                        let _ = state.persist_settings(&settings);
+                        state.core.write().settings = settings;
+                    }
                     state.loop_running.store(false, Ordering::Relaxed);
+                    state.flush_logs();
                 }
                 app.exit(0);
             }

@@ -42,7 +42,7 @@ jobs:
               '',
               'Our team will review your report shortly. To help us resolve it quickly:',
               '- 🔒 **Security Notice:** Please verify that your report does not expose confidential secrets, credentials, or personal network identifiers.',
-              '- 📋 **Diagnostics:** If reporting an unexpected error, include the relevant snippet from your application logs (`%LOCALAPPDATA%\\BlockAds Desktop\\blockads.log`).',
+              '- Diagnostics: If reporting an unexpected error, describe the error and include relevant details from the Diagnostics tab and your local database folder (`%LOCALAPPDATA%\\BlockAds Desktop\\`).',
               `- 📖 **Documentation:** Refer to our [Project Documentation](https://github.com/${context.repo.owner}/${context.repo.repo}/tree/master/docs) for technical specifications and architecture.`
             ].join('\n');
 

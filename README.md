@@ -1,135 +1,81 @@
-# BlockAds Desktop 🛡️
+# BlockAds Desktop
 
-**BlockAds Desktop** is an open-source, privacy-first Windows DNS filtering application engineered with a high-performance **Go** backend and a modern neo-brutalist **React + TypeScript + Wails v2** desktop interface.
+BlockAds Desktop is an open-source Windows DNS filtering application built with a **Rust** backend (`src-tauri`), **Tauri v2**, and a **React + TypeScript + Tailwind CSS** desktop interface.
 
-Inspired by mobile ad blockers like [blockads-android](https://github.com/pass-with-high-score/blockads-android) and the functional clarity of AdGuard Home, BlockAds Desktop provides local DNS-level ad, tracker, and malware blocking on Windows without complex driver installations or invasive HTTPS root certificates.
+Inspired by [blockads-android](https://github.com/pass-with-high-score/blockads-android) and AdGuard Home, BlockAds Desktop filters ad, tracker, and malware domains through a local DNS proxy with encrypted DNS-over-HTTPS (DoH) upstream resolution, without kernel drivers or HTTPS root certificates.
 
----
+## Architecture and Stack
 
-## 🎯 Architecture & Technologies
+- **Desktop runtime**: Tauri v2 (Rust + Microsoft Edge WebView2) with system tray integration.
+- **DNS core**: Pure Rust wire-format handler (`src-tauri/src/dns/`), compact reversed-label trie with interned sources (`src-tauri/src/filter.rs`), loopback UDP/TCP listener with inline fast-path and bounded upstream worker pool.
+- **Encrypted upstream**: RFC 8484 DoH via `reqwest` + `rustls` (native system root CAs, HTTP/2), bootstrap lookup scoped to the DoH endpoint hostname, zero plaintext fallback for user queries.
+- **Persistence**: Bundled SQLite via `rusqlite` in WAL mode (`blockads.db`), batched asynchronous query log writer, single active snapshot per subscription.
+- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS with Material 3 dark tokens mirrored from `blockads-android` (documented in [`DESIGN.md`](./DESIGN.md)).
+- **Target OS**: Windows 10 / Windows 11 (64-bit x64).
 
-- **Desktop Runtime**: [Wails v2](https://wails.io) (Go + Microsoft Edge WebView2)
-- **Engine Core**: Go 1.24+ / 1.25 (`github.com/miekg/dns`, reversed-label trie matcher, dual UDP/TCP server)
-- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS with Neo-brutalist design tokens
-- **Persistence**: Pure Go SQLite (`modernc.org/sqlite`, zero CGO, WAL mode)
-- **Design System**: Modern neo-brutalism documented in [`DESIGN.md`](./DESIGN.md)
-- **Target OS**: Windows 10 / Windows 11 (64-bit amd64)
+## Implemented Features
 
----
+- **Curated filter catalog and manual HTTPS subscriptions**: AdAway, StevenBlack Unified, OISD Basic, URLhaus, Dan Pollock, and Peter Lowe, plus manual HTTPS URL preview (`! Title:`, `! Description:`, `! Homepage:`).
+- **Hardened filter downloader**: HTTPS-only enforcement, embedded credential rejection, manual redirect validation (max 5 hops, blocks HTTPS-to-HTTP downgrades), SSRF protection rejecting private/loopback/link-local/CGNAT/metadata IPs (pinned to resolved IP), 25 MB response limit, HTML error-page rejection, and SHA-256 snapshot tracking with HTTP `ETag` / `Last-Modified` conditional updates.
+- **Local DNS proxy and O(1) cache**: Loopback listener on `127.0.0.1:53` (and `[::1]:53` when IPv6 loopback is available), falling back to an ephemeral port if port 53 is occupied. Bounded intrusive doubly-linked-list LRU cache partitioning by `(name, qtype, qclass, DO, CD)`, zero-TTL compliance, RFC 2308 negative caching, EDNS ECS/Cookie bypass, RFC 9520 failure damping, and a single-probe half-open circuit breaker.
+- **Rewrites and SafeSearch**: Exact/wildcard `A`, `AAAA`, and chained `CNAME` rewrites with loop detection (8-hop cap) and NODATA synthesis. SafeSearch policies for Google, Bing, DuckDuckGo, and YouTube (Yandex is marked unsupported because it requires dedicated resolvers). Explicit user rewrites take precedence over SafeSearch policies.
+- **Windows integration**: Portable mode (`portable.marker` or sibling `data/` directory with write probe) and installed mode (`%LOCALAPPDATA%\BlockAds Desktop`), per-user `HKCU` startup toggle, administrator-checked system DNS switching with static DNS backup and rollback on partial failure, and tray actions (Open, Pause protection, Quit and restore DNS).
 
-## 🚀 Current Implementation Status
+## Prerequisites
 
-### 1. Curated Filter Catalog & Manual URL Subscriptions
-- **Built-in Catalog**: Curated selection of verified filter lists (AdAway, StevenBlack Unified, OISD Basic, URLhaus, Dan Pollock, Peter Lowe) categorized by protection type with one-click subscription.
-- **Manual Filter Addition**: Add any remote filter-list URL with live metadata extraction (`! Title:`, `! Description:`, `! Homepage:`), format validation, and customizable display name.
-- **Canonical URL Normalization & Duplicate Prevention**: Lowercase scheme/host, port 443 stripping, fragment removal, and root slash normalization enforced at both backend and SQLite storage layers.
-- **Atomic Matcher Hot-Reloading**: Candidate filter rules are validated and snapshots persisted before atomically swapping the active matcher via lock-free atomic pointers with zero dropped queries.
-- **Hardened Downloader**: Bounded redirects (max 5), SSRF protection blocking private/loopback/link-local destinations, 25MB response limits, and rejection of HTML error pages.
+- Windows 10 or Windows 11 (64-bit x64)
+- Rust stable toolchain (`rustup`, `rustfmt`, `clippy`) and MSVC Build Tools
+- Node.js 22+ and `npm`
+- Microsoft Edge WebView2 (preinstalled on Windows 11 and current Windows 10)
 
-### 2. Provider-Specific SafeSearch Policies
-- **AdGuard-Compatible DNS Enforcement**: Enforces SafeSearch for Google, Bing, DuckDuckGo, YouTube, and Pixiv via canonical CNAME rewrites.
-- **Cache Invalidation & Precedence**: Policy changes immediately invalidate cached answers, ensuring strict rule precedence: Explicit Rewrites > SafeSearch Policies > Custom Rules > Subscriptions > Cache & Upstream.
+## Development and Verification
 
-### 3. High-Performance Go DNS Core & Encrypted Upstream
-- **Loopback Proxy**: RFC-compliant UDP and TCP DNS server strictly bound to `127.0.0.1:5335`.
-- **Encrypted DNS-over-HTTPS (DoH)**: RFC 8484 compliant DoH client targeting upstream resolvers (defaulting to `https://dns.caliph.dev/dns-query`) with bootstrap fallback and system CA verification.
-- **Zero Plaintext Fallback**: Bounded timeouts and TLS errors return `SERVFAIL` rather than falling back to unencrypted plaintext DNS.
-- **Bounded LRU DNS Cache**: Preserves client transaction IDs and question casing; supports negative caching (RFC 2308) and circuit breaker exponential backoff (RFC 9520) shielding upstream DoH outages.
-- **DNS Rewrites Engine**: Local wildcard and exact domain mapping with CNAME recursion loop detection.
-
-### 4. Dual Execution Modes: Portable & Installed
-- **Portable Mode**: Automatic detection when `portable.marker` or a `data/` directory exists adjacent to `BlockAds-Desktop.exe`. SQLite database, filter snapshots, and configuration are stored exclusively within the local `data/` folder with write-permission validation and zero registry pollution.
-- **Installed Mode**: Default per-user data isolation under `%LOCALAPPDATA%\BlockAds Desktop`.
-- **Optional "Start with Windows"**: Non-privileged, user-controlled startup toggle via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Quoted executable paths with automatic stale portable path detection.
-
-### 5. Packaging & Release Automation
-- **Windows NSIS Installer**: Professional setup installer with Start Menu and Desktop shortcuts, WebView2 bootstrapper support, and clean uninstaller that purges registry startup keys while preserving user databases.
-- **GitHub Actions Workflows**:
-  - `ci.yml`: Continuous integration on Windows runners validating Go formatting, `go vet`, unit tests, frontend build, and Wails binary compilation.
-  - `release-windows.yml`: Automated tag-triggered release workflow publishing standalone executables, NSIS setup installers, portable ZIP packages, and SHA-256 checksum manifests.
-
-> [!IMPORTANT]
-> **Architectural Boundary Disclaimer**:
-> BlockAds Desktop currently operates on loopback (`127.0.0.1:5335`). System-wide Windows network adapter redirection and background Windows Service integration are scheduled for Milestones 05-07. The application never falsely claims system-wide protection is active until those integrations are in place.
-
----
-
-## 🛠️ Prerequisites
-
-- **Operating System**: Windows 10 or Windows 11 (64-bit amd64)
-- **Go**: 1.24 or later
-- **Node.js**: 20+ LTS and `npm`
-- **Microsoft Edge WebView2**: Pre-installed on Windows 11 and current Windows 10
-- **Wails CLI v2**:
-  ```powershell
-  go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.0
-  ```
-
----
-
-## 💻 Development & Building
-
-### Run All Unit & Integration Tests
 ```powershell
-go test -v -count=1 ./...
-```
-
-### Static Analysis & Formatting Check
-```powershell
-go vet ./...
-gofmt -s -l .
-```
-
-### Build Frontend
-```powershell
+# Install frontend dependencies
 cd frontend
 npm ci
-npm run build
 cd ..
+
+# Typecheck and build frontend
+npx --prefix frontend tsc --noEmit
+npm --prefix frontend run build
+
+# Format, lint, and test Rust core
+cd src-tauri
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+
+# Optional live DoH check (requires network access)
+cargo test --test live_upstream -- --ignored --nocapture
+
+# Build release executable
+cargo build --release --locked
+cd ..
+
+# Build Windows NSIS installer
+npx --prefix frontend tauri build --bundles nsis
 ```
 
-### Run in Development Mode (Hot-Reload)
-```powershell
-wails dev
-```
+## Distribution Packages
 
-### Build Production Desktop Binary
-```powershell
-wails build
-```
-The compiled executable will be located at `build/bin/BlockAds-Desktop.exe`.
+Releases are automated by `.github/workflows/release-windows.yml` on `v*` tags:
 
-### Build NSIS Setup Installer (Requires NSIS on PATH)
-```powershell
-wails build -nsis
-```
+1. Standalone executable: `BlockAds-Desktop-vX.Y.Z-windows-x64.exe`
+2. Portable archive: `BlockAds-Desktop-vX.Y.Z-windows-x64-portable.zip` (includes `portable.marker` and `README-PORTABLE.txt`)
+3. Windows NSIS installer: `BlockAds-Desktop-vX.Y.Z-windows-x64-setup.exe`
+4. Checksums: `SHA256SUMS.txt`
 
----
+## Documentation
 
-## 📦 Distribution Packages
+- [`DESIGN.md`](./DESIGN.md): Visual tokens and component conventions matching the shipped UI.
+- [`docs/architecture.md`](./docs/architecture.md): Architecture specification and DNS pipeline notes.
+- [`docs/roadmap.md`](./docs/roadmap.md): Development milestone history and upcoming work.
+- [`docs/threat-model.md`](./docs/threat-model.md): Threat model and SSRF/DoH/storage boundaries.
+- [`CONTRIBUTING.md`](./CONTRIBUTING.md): Contributor setup and verification steps.
+- [`SECURITY.md`](./SECURITY.md): Vulnerability reporting and security posture.
+- [`CHANGELOG.md`](./CHANGELOG.md): Version history.
 
-Pre-built binaries and packages are published on [GitHub Releases](https://github.com/RusdiEneri/BlockAds-Desktop/releases):
+## License
 
-1. **Standalone Executable** (`BlockAds-Desktop-vX.Y.Z-windows-amd64.exe`): Single self-contained desktop binary.
-2. **Portable Edition** (`BlockAds-Desktop-vX.Y.Z-windows-amd64-portable.zip`): Includes `portable.marker` and `README-PORTABLE.txt`. Stores all data in a local `data/` directory.
-3. **Windows Setup Installer** (`BlockAds-Desktop-vX.Y.Z-windows-amd64-setup.exe`): NSIS installer for per-user installation with shortcuts and uninstaller.
-4. **Checksum Manifest** (`SHA256SUMS.txt`): Cryptographic verification for all release assets.
-
----
-
-## 📚 Documentation
-
-- [`DESIGN.md`](./DESIGN.md) — Neo-brutalist visual design system, tokens, and components.
-- [`docs/architecture.md`](./docs/architecture.md) — Architecture specification, DNS pipeline, and component separation.
-- [`docs/roadmap.md`](./docs/roadmap.md) — Milestone roadmap from foundation to service split and system tray.
-- [`docs/threat-model.md`](./docs/threat-model.md) — Threat model, security boundaries, and SSRF/DoH defenses.
-- [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Contribution guidelines, coding standards, and PR workflows.
-- [`SECURITY.md`](./SECURITY.md) — Vulnerability reporting policy and security disclosures.
-- [`CHANGELOG.md`](./CHANGELOG.md) — Version history and release notes.
-
----
-
-## ⚖️ License
-
-BlockAds Desktop is licensed under the [MIT License](./LICENSE).
-Copyright (c) 2026 Nuruddin Rusydi Ilham and BlockAds Desktop Contributors.
+MIT License. Copyright (c) 2026 Nuruddin Rusydi Ilham and BlockAds Desktop Contributors.

@@ -1,59 +1,61 @@
 ========================================================================
-BLOCKADS DESKTOP — PORTABLE MODE DISTRIBUTION
+BLOCKADS DESKTOP: PORTABLE MODE DISTRIBUTION
 ========================================================================
 
 Welcome to BlockAds Desktop (Portable Edition).
 
 1. WHAT IS PORTABLE MODE?
 -------------------------
-In Portable Mode, BlockAds Desktop operates completely self-contained.
-All persistent application state—including the SQLite database (blockads.db),
-filter-list snapshots, query logs, and user configuration—is stored inside
-a local "data" directory right next to BlockAds-Desktop.exe.
+In Portable Mode, BlockAds Desktop operates self-contained. All persistent
+application state, including the SQLite database (blockads.db), filter
+snapshots, query logs, and user configuration, is stored inside a local
+"data" directory right next to blockads-desktop.exe.
 
-Portable Mode is activated automatically because "portable.marker" is
+Portable Mode activates automatically because "portable.marker" is
 present in this directory.
 
 2. RUNTIME PREREQUISITES
 -------------------------
-- Operating System: 64-bit Windows 10 or Windows 11 (amd64 / x86_64).
-- WebView2 Runtime: Microsoft Edge WebView2 Runtime is required by Wails v2.
-  (It is preinstalled on Windows 11 and up-to-date Windows 10 systems.
+- Operating System: 64-bit Windows 10 or Windows 11 (x64).
+- WebView2 Runtime: Microsoft Edge WebView2 Runtime is required by Tauri v2.
+  (Preinstalled on Windows 11 and up-to-date Windows 10 systems.
   If missing, download the Evergreen Bootstrapper from:
   https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
-- Directory Permissions: Ensure this folder is placed in a writable location
-  (e.g., C:\Tools\BlockAds, or a USB flash drive). Do not run from a
-  read-only network share or CD/DVD.
+- Directory Permissions: Place this folder in a writable location (for
+  example, C:\Tools\BlockAds or a writable USB flash drive). Read-only
+  locations are refused rather than falling back to host app data.
 
 3. HOW TO RUN
 -------------
-Double-click `BlockAds-Desktop.exe` to launch the application.
-On the first run, it will automatically initialize `data/blockads.db`
-and set up the local DNS filtering engine on loopback (127.0.0.1:5335).
+Double-click `blockads-desktop.exe` to launch the application.
+On first run, it initializes `data/blockads.db` and binds the local DNS
+engine on loopback port 53 (or an ephemeral loopback port if port 53 is
+already in use by another DNS service).
+
+To route Windows system-wide DNS through BlockAds, run the app as
+administrator and toggle protection on in the dashboard.
 
 4. BACKUP AND RESTORATION
 -------------------------
-- To backup your settings, custom rules, and filter subscriptions, simply copy
+- To back up your settings, custom rules, and filter subscriptions, copy
   the entire `data/` folder.
-- To transfer BlockAds Desktop to another PC or USB drive, copy the entire
+- To move BlockAds Desktop to another PC or USB drive, copy the entire
   portable directory.
-- No files are written to %APPDATA% or %LOCALAPPDATA% when running in portable
-  mode.
+- No files are written to %APPDATA% or %LOCALAPPDATA% in portable mode.
 
 5. START WITH WINDOWS IN PORTABLE MODE
 ---------------------------------------
 If you enable "Start with Windows" in Settings while in portable mode, the
-application registers its current full executable path in your personal Windows
-Run registry (HKCU). If you move the portable folder to a new location,
-BlockAds Desktop will detect the moved path on next launch and prompt you to
-re-synchronize or update the path.
+application registers its current executable path in your personal Windows
+Run registry key (HKCU). If you move the portable folder later, Settings
+reports that the stored path points to another location or a missing file.
 
-6. SYSTEM PRIVACY & BOUNDARIES
-------------------------------
-BlockAds Desktop does NOT install any kernel drivers, does NOT install background
-system services, and does NOT silently change your Windows network adapter DNS
-settings. It binds a high-performance local DNS server on 127.0.0.1:5335 that
-forwards filtered queries over encrypted DNS-over-HTTPS (DoH).
+6. SYSTEM PRIVACY AND BOUNDARIES
+---------------------------------
+BlockAds Desktop does not install kernel drivers or Windows services, and
+it never modifies Windows adapter DNS settings unless you explicitly turn
+on protection with administrator privileges. Allowed queries are forwarded
+over encrypted DNS-over-HTTPS (DoH) without plaintext DNS fallback.
 
 ========================================================================
 Project repository: https://github.com/RusdiEneri/BlockAds-Desktop

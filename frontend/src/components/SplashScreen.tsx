@@ -39,6 +39,9 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.0', i
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Starting BlockAds Desktop"
       className={`fixed inset-0 z-50 flex items-center justify-center bg-[#0d1117] transition-opacity duration-300 ${
         fading ? 'opacity-0' : 'opacity-100'
       }`}
@@ -46,7 +49,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.0', i
       <div className="w-[380px] rounded-2xl bg-[#161b22] p-6 m3-elev-2">
         <div className="flex items-center gap-3">
           <span className="flex h-12 w-12 items-center justify-center rounded-full bg-[#163822]">
-            <ShieldCheck className={`h-6 w-6 ${error ? 'text-[#ff6b6b]' : 'text-[#39d353]'}`} />
+            <ShieldCheck aria-hidden="true" className={`h-6 w-6 ${error ? 'text-[#ff6b6b]' : 'text-[#39d353]'}`} />
           </span>
           <div>
             <p className="text-[20px] font-semibold leading-6">BlockAds</p>
@@ -75,7 +78,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.0', i
         {error ? (
           <div className="mt-4 flex flex-col gap-3">
             <p className="flex items-start gap-2 rounded-xl bg-[#3f1518] p-3 text-[12px] leading-5 text-[#f0f6fc]">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#ff6b6b]" />
+              <AlertTriangle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-[#ff6b6b]" />
               {error}
             </p>
             {onRetry ? (
@@ -84,7 +87,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.0', i
                 onClick={onRetry}
                 className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-[#39d353] px-4 text-[13px] font-medium text-[#071a0e] hover:bg-[#4ade6b] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#39d353]"
               >
-                <RefreshCw className="h-4 w-4" />
+                <RefreshCw aria-hidden="true" className="h-4 w-4" />
                 Retry
               </button>
             ) : null}

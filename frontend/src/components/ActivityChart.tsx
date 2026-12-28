@@ -76,7 +76,7 @@ export function ActivityChart({ buckets, loading, error }: ActivityChartProps) {
         })}
       </div>
 
-      <div className="flex justify-between text-[11px] text-[#6e7681]">
+      <div className="flex justify-between text-[11px] text-[#8b949e]">
         <span>24h ago</span>
         <span>Now</span>
       </div>

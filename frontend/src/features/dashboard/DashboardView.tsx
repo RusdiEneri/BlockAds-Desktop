@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NeoCard } from '../../components/NeoCard';
 import { NeoBadge } from '../../components/NeoBadge';
 import { NeoButton } from '../../components/NeoButton';
@@ -98,9 +98,9 @@ export function DashboardView({ status, telemetry, feed, onToggle, busy, error }
 
       <NeoCard noPadding className={`${ambient} px-6 pb-6 pt-6`}>
         <div className="flex flex-col items-center text-center">
-          <h1 className="text-[28px] font-bold leading-9" style={{ color: headlineColor }}>
+          <h2 className="text-[28px] font-bold leading-9" style={{ color: headlineColor }}>
             {headline}
-          </h1>
+          </h2>
           <p className="mt-2 max-w-[420px] text-[14px] leading-5 text-[#8b949e]">{status?.message ?? 'Reading engine state.'}</p>
 
           <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
@@ -156,10 +156,10 @@ export function DashboardView({ status, telemetry, feed, onToggle, busy, error }
             <ul className="-mx-1">
               {blocked.map((entry, index) => (
                 <li
-                  key={`${entry.id}-${entry.domain}`}
+                  key={entry.id}
                   className="flex items-center gap-3 rounded-lg px-1 py-2"
                 >
-                  <span className="w-5 text-[12px] font-bold text-[#6e7681]">{index + 1}</span>
+                  <span className="w-5 text-[12px] font-bold text-[#8b949e]">{index + 1}</span>
                   <span className="min-w-0 flex-1 truncate text-[13px] text-[#f0f6fc]" title={entry.domain}>
                     {entry.domain}
                   </span>
@@ -187,7 +187,7 @@ export function DashboardView({ status, telemetry, feed, onToggle, busy, error }
                 value={domain}
                 onChange={(event) => setDomain(event.target.value)}
                 placeholder="doubleclick.net"
-                className="min-w-0 flex-1 rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#6e7681] focus:border-[#39d353]"
+                className="min-w-0 flex-1 rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#8b949e] focus:border-[#39d353]"
               />
               <NeoButton type="submit" variant="tonal" disabled={!domain.trim()}>
                 Check
@@ -213,7 +213,7 @@ function StatCard({ label, value, hint, tone }: { label: string; value: string; 
       <p className="mt-1 text-[22px] font-bold leading-7" style={{ color: tone ?? '#f0f6fc' }}>
         {value}
       </p>
-      {hint ? <p className="text-[11px] text-[#6e7681]">{hint}</p> : null}
+      {hint ? <p className="text-[11px] text-[#8b949e]">{hint}</p> : null}
     </NeoCard>
   );
 }

@@ -44,7 +44,7 @@ export const NeoButton: React.FC<NeoButtonProps> = ({
     <button
       type="button"
       disabled={disabled || isLoading}
-      className={`inline-flex select-none items-center justify-center rounded-full font-medium tracking-[0.01em] transition-colors duration-150 disabled:cursor-not-allowed disabled:bg-[#21262d] disabled:text-[#6e7681] ${SIZES[size]} ${VARIANTS[variant]} ${className}`}
+      className={`inline-flex select-none items-center justify-center rounded-full font-medium tracking-[0.01em] transition-colors duration-150 disabled:cursor-not-allowed disabled:bg-[#21262d] disabled:text-[#8b949e] disabled:opacity-60 ${SIZES[size]} ${VARIANTS[variant]} ${className}`}
       {...props}
     >
       {isLoading ? (

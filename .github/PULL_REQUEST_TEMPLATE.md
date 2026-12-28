@@ -10,11 +10,11 @@
 
 ## Verification & Testing
 <!-- Please describe the tests and verification steps performed -->
-- [ ] `go test -count=1 ./...` passes
-- [ ] `go vet ./...` passes
-- [ ] `gofmt -s -l .` reports no unformatted files
+- [ ] `cargo fmt --all -- --check` passes (in `src-tauri/`)
+- [ ] `cargo clippy --all-targets -- -D warnings` passes (in `src-tauri/`)
+- [ ] `cargo test --all-targets` passes (in `src-tauri/`)
 - [ ] `npm --prefix frontend run build` passes cleanly
-- [ ] `wails build` compiles without errors
+- [ ] `cargo build --release --locked` compiles without errors (in `src-tauri/`)
 
 ## Checklist
 - [ ] My code adheres to the project's coding and anti-slop guidelines.

@@ -36,7 +36,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, appVe
   return (
     <aside className="flex h-screen w-[88px] shrink-0 flex-col items-center border-r border-[#21262d] bg-[#161b22] py-3 select-none">
       <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-[#163822]">
-        <Gauge className={`h-6 w-6 ${isProtected ? 'text-[#39d353]' : 'text-[#8b949e]'}`} />
+        <Gauge aria-hidden="true" className={`h-6 w-6 ${isProtected ? 'text-[#39d353]' : 'text-[#8b949e]'}`} />
       </div>
 
       <nav aria-label="Primary" className="flex w-full flex-1 flex-col items-center gap-1">
@@ -57,6 +57,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, appVe
                 }`}
               >
                 <Icon
+                  aria-hidden="true"
                   className={`h-5 w-5 ${active ? 'text-[#39d353]' : 'text-[#8b949e] group-hover:text-[#f0f6fc]'}`}
                 />
               </span>
@@ -72,7 +73,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, appVe
         })}
       </nav>
 
-      <div className="px-2 text-center text-[10px] leading-3 text-[#6e7681]">{appVersion}</div>
+      <div className="px-2 text-center text-[10px] leading-3 text-[#8b949e]">{appVersion}</div>
     </aside>
   );
 };

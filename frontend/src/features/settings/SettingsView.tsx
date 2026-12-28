@@ -1,4 +1,4 @@
-﻿import { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NeoCard } from '../../components/NeoCard';
 import { NeoBadge } from '../../components/NeoBadge';
 import { NeoButton } from '../../components/NeoButton';
@@ -14,7 +14,7 @@ interface SettingsViewProps {
 }
 
 const FIELD =
-  'w-full rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#6e7681] focus:border-[#39d353]';
+  'w-full rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#8b949e] focus:border-[#39d353]';
 
 export function SettingsView({ settings, safeSearch, startup, appInfo, onChanged }: SettingsViewProps) {
   const [url, setUrl] = useState(settings?.upstreamDohUrl ?? '');
@@ -104,7 +104,7 @@ export function SettingsView({ settings, safeSearch, startup, appInfo, onChanged
                 onChange={(event) => setBootstrap(event.target.value)}
                 className={FIELD}
               />
-              <p className="mt-1 text-[11px] leading-4 text-[#6e7681]">
+              <p className="mt-1 text-[11px] leading-4 text-[#8b949e]">
                 Only used to look up the DoH server itself, never for your own queries.
               </p>
             </div>
@@ -125,7 +125,7 @@ export function SettingsView({ settings, safeSearch, startup, appInfo, onChanged
               <NeoButton variant="outlined" onClick={() => toggleStartup(!startup.enabled)}>
                 {startup.enabled ? 'Disable startup' : 'Enable startup'}
               </NeoButton>
-              <p className="break-all text-[11px] leading-4 text-[#6e7681]">{startup.executablePath}</p>
+              <p className="break-all text-[11px] leading-4 text-[#8b949e]">{startup.executablePath}</p>
             </div>
           ) : (
             <p className="py-6 text-center text-[13px] text-[#8b949e]">Reading the startup entry.</p>
@@ -175,7 +175,7 @@ export function SettingsView({ settings, safeSearch, startup, appInfo, onChanged
               <a
                 href={provider.docUrl}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="mt-2 inline-block text-[11px] text-[#86efac] underline decoration-dotted underline-offset-2 hover:text-[#39d353]"
               >
                 Provider documentation

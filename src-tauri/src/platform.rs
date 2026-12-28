@@ -8,9 +8,20 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use parking_lot::Mutex;
+
 const APP_DIR_NAME: &str = "BlockAds Desktop";
 const RUN_VALUE_NAME: &str = "BlockAds Desktop";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+#[derive(Debug, Clone)]
+struct AdapterDnsBackup {
+    alias: String,
+    v4_static: Vec<String>,
+    v6_static: Vec<String>,
+}
+
+static DNS_BACKUP: Mutex<Option<Vec<AdapterDnsBackup>>> = Mutex::new(None);
 
 pub fn current_exe_dir() -> PathBuf {
     std::env::current_exe()
@@ -29,7 +40,7 @@ pub fn portable_data_dir() -> Option<PathBuf> {
         return None;
     }
     std::fs::create_dir_all(&data).ok()?;
-    // A read-only USB stick must not look portable, because writes would fail.
+    // Refuse read-only portable locations instead of silently falling back.
     let probe = data.join(".write-probe");
     std::fs::write(&probe, b"ok").ok()?;
     let _ = std::fs::remove_file(&probe);
@@ -141,18 +152,30 @@ fn delete_run_value() -> Result<(), String> {
     }
 }
 
-/// Set or restore the DNS servers of every connected physical adapter.
-///
-/// `netsh` is used instead of WMI because it works without COM apartments and
-/// its exit codes are stable. Both calls need elevation; failure is surfaced
-/// verbatim so the operator knows the system is not yet covered.
-pub fn apply_system_dns() -> Result<String, String> {
-    let adapters = connected_adapter_names()?;
-    if adapters.is_empty() {
+#[cfg(not(windows))]
+fn read_run_value() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+fn write_run_value(_value: &str) -> Result<(), String> {
+    Err("Startup launch is only supported on Windows.".into())
+}
+
+#[cfg(not(windows))]
+fn delete_run_value() -> Result<(), String> {
+    Ok(())
+}
+
+/// Apply loopback DNS to every connected physical adapter, recording each
+/// adapter's previous configuration so restoration preserves static DNS.
+pub fn apply_system_dns(ipv6_bound: bool) -> Result<String, String> {
+    let backups = snapshot_connected_adapters()?;
+    if backups.is_empty() {
         return Err("No connected network adapters were found.".into());
     }
-    let mut applied = Vec::new();
-    for adapter in adapters {
+    let mut applied: Vec<AdapterDnsBackup> = Vec::new();
+    for backup in &backups {
         let v4 = run_hidden(
             "netsh",
             &[
@@ -160,43 +183,70 @@ pub fn apply_system_dns() -> Result<String, String> {
                 "ip",
                 "set",
                 "dns",
-                &format!("name={adapter}"),
+                &format!("name={}", backup.alias),
                 "static",
                 "127.0.0.1",
                 "primary",
             ],
         );
-        let v6 = run_hidden(
-            "netsh",
-            &[
-                "interface",
-                "ipv6",
-                "set",
-                "dnsservers",
-                &format!("name={adapter}"),
-                "static",
-                "::1",
-                "primary",
-            ],
-        );
         if v4.is_err() {
+            // Roll back any adapter already switched so we never leave half the
+            // machine pointing at loopback.
+            for done in &applied {
+                restore_adapter(done);
+            }
             return Err(format!(
-                "Windows refused the DNS change on {adapter}. Run BlockAds Desktop as administrator to enforce system wide filtering."
+                "Windows refused the DNS change on {}. Run BlockAds Desktop as administrator to enforce system wide filtering.",
+                backup.alias
             ));
         }
-        let _ = v6;
-        applied.push(adapter);
+        if ipv6_bound {
+            let _ = run_hidden(
+                "netsh",
+                &[
+                    "interface",
+                    "ipv6",
+                    "set",
+                    "dnsservers",
+                    &format!("name={}", backup.alias),
+                    "static",
+                    "::1",
+                    "primary",
+                ],
+            );
+        }
+        applied.push(backup.clone());
     }
+    let names: Vec<String> = applied.iter().map(|b| b.alias.clone()).collect();
+    *DNS_BACKUP.lock() = Some(applied);
     let _ = run_hidden("ipconfig", &["/flushdns"]);
     Ok(format!(
         "System DNS now routes through BlockAds on: {}",
-        applied.join(", ")
+        names.join(", ")
     ))
 }
 
 pub fn restore_system_dns() -> Result<String, String> {
-    let adapters = connected_adapter_names()?;
-    for adapter in &adapters {
+    let saved = DNS_BACKUP.lock().take();
+    let targets = match saved {
+        Some(list) if !list.is_empty() => list,
+        _ => snapshot_connected_adapters()?,
+    };
+    let mut names = Vec::with_capacity(targets.len());
+    for target in &targets {
+        restore_adapter(target);
+        names.push(target.alias.as_str());
+    }
+    let _ = run_hidden("ipconfig", &["/flushdns"]);
+    if names.is_empty() {
+        Ok("No connected adapters needed restoring.".into())
+    } else {
+        Ok(format!("DNS settings restored on: {}", names.join(", ")))
+    }
+}
+
+fn restore_adapter(backup: &AdapterDnsBackup) {
+    if backup.v4_static.is_empty() {
         let _ = run_hidden(
             "netsh",
             &[
@@ -204,10 +254,42 @@ pub fn restore_system_dns() -> Result<String, String> {
                 "ip",
                 "set",
                 "dns",
-                &format!("name={adapter}"),
+                &format!("name={}", backup.alias),
                 "dhcp",
             ],
         );
+    } else {
+        let _ = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ip",
+                "set",
+                "dns",
+                &format!("name={}", backup.alias),
+                "static",
+                &backup.v4_static[0],
+                "primary",
+            ],
+        );
+        for (i, addr) in backup.v4_static.iter().enumerate().skip(1) {
+            let idx = (i + 1).to_string();
+            let _ = run_hidden(
+                "netsh",
+                &[
+                    "interface",
+                    "ip",
+                    "add",
+                    "dns",
+                    &format!("name={}", backup.alias),
+                    addr,
+                    &format!("index={idx}"),
+                ],
+            );
+        }
+    }
+
+    if backup.v6_static.is_empty() {
         let _ = run_hidden(
             "netsh",
             &[
@@ -215,56 +297,91 @@ pub fn restore_system_dns() -> Result<String, String> {
                 "ipv6",
                 "set",
                 "dnsservers",
-                &format!("name={adapter}"),
+                &format!("name={}", backup.alias),
                 "dhcp",
             ],
         );
-    }
-    let _ = run_hidden("ipconfig", &["/flushdns"]);
-    if adapters.is_empty() {
-        Ok("No connected adapters needed restoring.".into())
     } else {
-        Ok(format!(
-            "DNS settings returned to DHCP on: {}",
-            adapters.join(", ")
-        ))
+        let _ = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "set",
+                "dnsservers",
+                &format!("name={}", backup.alias),
+                "static",
+                &backup.v6_static[0],
+                "primary",
+            ],
+        );
+        for (i, addr) in backup.v6_static.iter().enumerate().skip(1) {
+            let idx = (i + 1).to_string();
+            let _ = run_hidden(
+                "netsh",
+                &[
+                    "interface",
+                    "ipv6",
+                    "add",
+                    "dnsservers",
+                    &format!("name={}", backup.alias),
+                    addr,
+                    &format!("index={idx}"),
+                ],
+            );
+        }
     }
 }
 
-pub fn system_dns_active() -> bool {
-    connected_adapters()
-        .map(|list| {
-            list.iter()
-                .any(|(_, servers)| servers.iter().any(|s| s == "127.0.0.1"))
+fn parse_static_servers(output: &str) -> Vec<String> {
+    if !output.contains("Statically Configured") {
+        return Vec::new();
+    }
+    output
+        .lines()
+        .filter_map(|line| {
+            let candidate = line.rsplit(':').next().unwrap_or(line).trim();
+            let ip: std::net::IpAddr = candidate.parse().ok()?;
+            if ip.is_loopback() {
+                None
+            } else {
+                Some(ip.to_string())
+            }
         })
-        .unwrap_or(false)
+        .collect()
 }
 
-/// Returns the DNS servers Windows reports for each connected IPv4 interface.
-fn connected_adapters() -> Result<Vec<(String, Vec<String>)>, String> {
-    let output = run_hidden("powershell", &[
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { \"$($_.InterfaceAlias.Split(',')[0])|$($_.ServerAddresses -join ';')\" }",
-    ])
-    .map_err(|e| format!("Could not read adapter DNS settings: {e}"))?;
-    let mut out = Vec::new();
-    for line in output.lines() {
-        let Some((alias, servers)) = line.split_once('|') else {
-            continue;
-        };
-        let alias = alias.trim();
-        if alias.is_empty() || alias.contains("Loopback") {
-            continue;
-        }
-        let servers = servers
-            .split(';')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        out.push((alias.to_string(), servers));
+fn snapshot_connected_adapters() -> Result<Vec<AdapterDnsBackup>, String> {
+    let names = connected_adapter_names()?;
+    let mut out = Vec::with_capacity(names.len());
+    for alias in names {
+        let v4_out = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ip",
+                "show",
+                "dnsservers",
+                &format!("name={alias}"),
+            ],
+        )
+        .unwrap_or_default();
+        let v6_out = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "show",
+                "dnsservers",
+                &format!("name={alias}"),
+            ],
+        )
+        .unwrap_or_default();
+        out.push(AdapterDnsBackup {
+            alias,
+            v4_static: parse_static_servers(&v4_out),
+            v6_static: parse_static_servers(&v6_out),
+        });
     }
     Ok(out)
 }
@@ -285,7 +402,7 @@ fn connected_adapter_names() -> Result<Vec<String>, String> {
         .filter(|line| {
             !line.is_empty()
                 && !line.contains("Loopback")
-                && !line.starts_with("vEthernet") // Hyper-V virtual switch
+                && !line.starts_with("vEthernet")
                 && !line.contains("Tailscale")
         })
         .map(str::to_string)
@@ -312,7 +429,7 @@ fn run_hidden(program: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Resident working set in MB, measured, not estimated.
+/// Resident working set in MB, measured from the OS.
 #[cfg(windows)]
 pub fn resident_memory_mb() -> f64 {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};

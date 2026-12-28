@@ -1,4 +1,4 @@
-﻿import { useState } from 'react';
+import { useState } from 'react';
 import { NeoCard } from '../../components/NeoCard';
 import { NeoBadge } from '../../components/NeoBadge';
 import { NeoButton } from '../../components/NeoButton';
@@ -19,7 +19,7 @@ function statusBadge(list: FilterList) {
 }
 
 const FIELD =
-  'w-full rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#6e7681] focus:border-[#39d353]';
+  'w-full rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#8b949e] focus:border-[#39d353]';
 
 export function FilterListsView({ lists, catalog, onChanged }: FilterListsViewProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -117,7 +117,7 @@ export function FilterListsView({ lists, catalog, onChanged }: FilterListsViewPr
                         <h3 className="truncate text-[13px] font-medium text-[#f0f6fc]">{list.name}</h3>
                         {statusBadge(list)}
                       </div>
-                      <p className="mt-0.5 break-all text-[11px] leading-4 text-[#6e7681]">{list.sourceUrl}</p>
+                      <p className="mt-0.5 break-all text-[11px] leading-4 text-[#8b949e]">{list.sourceUrl}</p>
                     </div>
                     <label className="flex items-center gap-2 text-[12px] text-[#8b949e]">
                       <input
@@ -202,7 +202,7 @@ export function FilterListsView({ lists, catalog, onChanged }: FilterListsViewPr
                   {preview.description ? (
                     <p className="text-[12px] leading-4 text-[#8b949e]">{preview.description}</p>
                   ) : null}
-                  <p className="text-[11px] text-[#6e7681]">
+                  <p className="text-[11px] text-[#8b949e]">
                     {preview.format} format · {preview.ruleCount.toLocaleString('en-US')} domains detected
                   </p>
                   {preview.isAlreadySubscribed ? (
@@ -234,7 +234,7 @@ export function FilterListsView({ lists, catalog, onChanged }: FilterListsViewPr
                       <NeoBadge tone="info">{item.category}</NeoBadge>
                     </div>
                     <p className="mt-1 text-[12px] leading-4 text-[#8b949e]">{item.description}</p>
-                    <p className="mt-1 text-[11px] text-[#6e7681]">
+                    <p className="mt-1 text-[11px] text-[#8b949e]">
                       {item.maintainer} · {item.license}
                     </p>
                   </div>
@@ -256,7 +256,7 @@ export function FilterListsView({ lists, catalog, onChanged }: FilterListsViewPr
               </li>
             ))}
           </ul>
-          <p className="mt-3 text-[11px] leading-4 text-[#6e7681]">
+          <p className="mt-3 text-[11px] leading-4 text-[#8b949e]">
             Lists are downloaded over HTTPS from their own host. BlockAds never proxies filter content and never reports
             which lists you use.
           </p>

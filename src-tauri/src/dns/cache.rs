@@ -1,13 +1,13 @@
-//! Bounded LRU answer cache plus the failure memory that shields the proxy
-//! during an upstream outage.
+//! Bounded O(1) LRU answer cache plus failure memory that shields the proxy
+//! during upstream outages.
 //!
-//! Keys mirror the Go engine: name, qtype, qclass, DO and CD. NXDOMAIN without
-//! CNAME data is stored name-wide so a missing name costs one upstream round
-//! trip, not one per record type.
+//! Keys partition by canonical domain name, qtype, qclass, DO and CD bits.
+//! NXDOMAIN without CNAME data is stored name-wide so a missing name costs
+//! one upstream round trip rather than one per record type.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use parking_lot::Mutex;
@@ -46,6 +46,121 @@ struct Entry {
     ttl: u32,
 }
 
+struct LruNode {
+    key: Key,
+    entry: Entry,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct LruInner {
+    map: HashMap<Key, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>, // least recently used
+    tail: Option<usize>, // most recently used
+    capacity: usize,
+}
+
+impl LruInner {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(capacity),
+            nodes: Vec::with_capacity(capacity),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            capacity,
+        }
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("active LRU node");
+            (node.prev, node.next)
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev node").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("next node").prev = prev,
+            None => self.tail = prev,
+        }
+        let node = self.nodes[idx].as_mut().expect("active LRU node");
+        node.prev = None;
+        node.next = None;
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        let node = self.nodes[idx].as_mut().expect("active LRU node");
+        node.prev = old_tail;
+        node.next = None;
+        match old_tail {
+            Some(t) => self.nodes[t].as_mut().expect("tail node").next = Some(idx),
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    fn remove_idx(&mut self, idx: usize) -> Key {
+        self.unlink(idx);
+        let node = self.nodes[idx].take().expect("active LRU node");
+        self.free.push(idx);
+        node.key
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_tail(idx);
+    }
+
+    fn insert(&mut self, key: Key, entry: Entry) {
+        if let Some(&idx) = self.map.get(&key) {
+            let node = self.nodes[idx].as_mut().expect("active LRU node");
+            node.entry = entry;
+            self.move_to_tail(idx);
+            return;
+        }
+        if self.map.len() >= self.capacity {
+            if let Some(oldest) = self.head {
+                let evicted_key = self.remove_idx(oldest);
+                self.map.remove(&evicted_key);
+            }
+        }
+        let node = LruNode {
+            key: key.clone(),
+            entry,
+            prev: None,
+            next: None,
+        };
+        let idx = match self.free.pop() {
+            Some(slot) => {
+                self.nodes[slot] = Some(node);
+                slot
+            }
+            None => {
+                self.nodes.push(Some(node));
+                self.nodes.len() - 1
+            }
+        };
+        self.push_tail(idx);
+        self.map.insert(key, idx);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CacheStats {
     pub hits: u64,
@@ -55,9 +170,9 @@ pub struct CacheStats {
 }
 
 pub struct DnsCache {
-    map: Mutex<HashMap<Key, Entry>>,
-    order: Mutex<Vec<Key>>,
+    inner: Mutex<LruInner>,
     capacity: usize,
+    enabled: AtomicBool,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -66,74 +181,102 @@ impl DnsCache {
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.max(64);
         Self {
-            map: Mutex::new(HashMap::with_capacity(capacity)),
-            order: Mutex::new(Vec::with_capacity(capacity)),
+            inner: Mutex::new(LruInner::new(capacity)),
             capacity,
+            enabled: AtomicBool::new(true),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
     }
 
-    fn key(request: &Request) -> Option<Key> {
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.flush();
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn key(request: &Request, do_bit: bool) -> Option<Key> {
         if request.question.name.is_empty() {
             return None;
         }
-        // Any additional section is treated as DO=1 and kept in its own slot,
-        // because the OPT flags are not parsed out of the raw tail.
         Some(Key {
             name: request.question.name.to_ascii_lowercase(),
             qtype: request.question.qtype,
             qclass: request.question.qclass,
-            do_bit: request.header.arcount > 0,
+            do_bit,
             cd_bit: request.header.flags & 0x0010 != 0,
         })
     }
 
     pub fn get(&self, request: &Request) -> Option<Vec<u8>> {
-        if proto::has_client_specific_edns(&request.raw) {
+        if !self.is_enabled() {
+            return None;
+        }
+        let edns = proto::edns_info(&request.raw);
+        if edns.client_specific {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let key = Self::key(request)?;
-        let mut map = self.map.lock();
-        let name_key = Key::name_wide(&key.name, key.qclass, key.do_bit, key.cd_bit);
-        let lookup = if map.contains_key(&key) {
-            key.clone()
+        let key = Self::key(request, edns.do_bit)?;
+        let mut inner = self.inner.lock();
+        let (lookup_idx, matched_exact) = if let Some(&idx) = inner.map.get(&key) {
+            (idx, true)
         } else {
-            name_key
+            let name_key = Key::name_wide(&key.name, key.qclass, key.do_bit, key.cd_bit);
+            match inner.map.get(&name_key) {
+                Some(&idx) => (idx, false),
+                None => {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            }
         };
-        let Some(entry) = map.get(&lookup) else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
+
+        let (elapsed, expired) = {
+            let node = inner.nodes[lookup_idx].as_ref().expect("active LRU node");
+            let elapsed = node.entry.stored.elapsed().as_secs();
+            (elapsed, elapsed >= node.entry.ttl as u64)
         };
-        let elapsed = entry.stored.elapsed().as_secs();
-        if elapsed >= entry.ttl as u64 {
-            map.remove(&lookup);
-            drop(map);
-            self.touch(&lookup, true);
+        if expired {
+            let expired_key = inner.remove_idx(lookup_idx);
+            inner.map.remove(&expired_key);
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let mut message = entry.message.clone();
-        let ttl = entry.ttl;
-        let is_nxdomain = message.len() > 3 && message[3] & 0x0F == rcode::NXDOMAIN;
-        if is_nxdomain && lookup.qtype != key.qtype {
-            // Name-wide NXDOMAIN still needs the requested question echoed.
-            message = proto::error_reply(request, rcode::NXDOMAIN);
-        }
-        drop(map);
+
+        let mut message = {
+            let node = inner.nodes[lookup_idx].as_ref().expect("active LRU node");
+            let raw = &node.entry.message;
+            let is_nxdomain = raw.len() > 3 && raw[3] & 0x0F == rcode::NXDOMAIN;
+            if is_nxdomain && !matched_exact {
+                // Name-wide NXDOMAIN must echo the caller's requested qtype.
+                proto::error_reply(request, rcode::NXDOMAIN)
+            } else {
+                raw.clone()
+            }
+        };
+        inner.move_to_tail(lookup_idx);
+        drop(inner);
+
         proto::age_message(&mut message, elapsed);
-        let _ = ttl;
-        self.touch(&lookup, false);
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(message)
     }
 
     pub fn put(&self, request: &Request, response: &[u8]) {
-        if proto::has_client_specific_edns(&request.raw) {
+        if !self.is_enabled() {
             return;
         }
-        let Some(key) = Self::key(request) else {
+        let edns = proto::edns_info(&request.raw);
+        if edns.client_specific {
+            return;
+        }
+        let Some(key) = Self::key(request, edns.do_bit) else {
             return;
         };
         if response.len() < 12 {
@@ -143,8 +286,9 @@ impl DnsCache {
         let answer_count = u16::from_be_bytes([response[6], response[7]]);
         let ttl = match rcode_value {
             rcode::NOERROR if answer_count > 0 => proto::answer_ttl(response),
-            rcode::NOERROR => proto::negative_ttl(response).map(|t| t.min(MAX_NEGATIVE_TTL_SECS)),
-            rcode::NXDOMAIN => proto::negative_ttl(response).map(|t| t.min(MAX_NEGATIVE_TTL_SECS)),
+            rcode::NOERROR | rcode::NXDOMAIN => {
+                proto::negative_ttl(response).map(|t| t.min(MAX_NEGATIVE_TTL_SECS))
+            }
             _ => None,
         };
         let Some(ttl) = ttl else { return };
@@ -161,44 +305,18 @@ impl DnsCache {
         } else {
             key
         };
-        let mut map = self.map.lock();
-        let insert_new = !map.contains_key(&store_key);
-        map.insert(
-            store_key.clone(),
+        self.inner.lock().insert(
+            store_key,
             Entry {
                 message: stored,
                 stored: Instant::now(),
                 ttl,
             },
         );
-        if insert_new {
-            drop(map);
-            let mut order = self.order.lock();
-            if order.len() >= self.capacity {
-                if let Some(oldest) = order.first().cloned() {
-                    let mut map = self.map.lock();
-                    map.remove(&oldest);
-                    drop(map);
-                    order.remove(0);
-                }
-            }
-            order.push(store_key);
-        }
-    }
-
-    fn touch(&self, key: &Key, remove: bool) {
-        let mut order = self.order.lock();
-        if let Some(pos) = order.iter().position(|k| k == key) {
-            order.remove(pos);
-            if !remove {
-                order.push(key.clone());
-            }
-        }
     }
 
     pub fn flush(&self) {
-        self.map.lock().clear();
-        self.order.lock().clear();
+        self.inner.lock().clear();
         self.hits.store(0, Ordering::Relaxed);
         self.misses.store(0, Ordering::Relaxed);
     }
@@ -207,7 +325,7 @@ impl DnsCache {
         CacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
-            size: self.map.lock().len(),
+            size: self.inner.lock().map.len(),
             capacity: self.capacity,
         }
     }
@@ -217,7 +335,6 @@ impl DnsCache {
 pub enum UpstreamFailure {
     Transport,
     ServFail,
-    Negative,
 }
 
 struct FailureEntry {
@@ -249,11 +366,7 @@ impl FailureCache {
         );
         let mut map = self.map.lock();
         match map.get(&key) {
-            Some(entry)
-                if entry.at.elapsed() < FAILURE_TTL && entry.kind != UpstreamFailure::Negative =>
-            {
-                Some(entry.kind)
-            }
+            Some(entry) if entry.at.elapsed() < FAILURE_TTL => Some(entry.kind),
             Some(_) => {
                 map.remove(&key);
                 None
@@ -309,9 +422,7 @@ mod tests {
         raw.extend_from_slice(&0x1234u16.to_be_bytes());
         raw.extend_from_slice(&0x0100u16.to_be_bytes());
         raw.extend_from_slice(&1u16.to_be_bytes());
-        raw.extend_from_slice(&0u16.to_be_bytes());
-        raw.extend_from_slice(&0u16.to_be_bytes());
-        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
         raw.extend_from_slice(&encode_name(name));
         raw.extend_from_slice(&qtype_value.to_be_bytes());
         raw.extend_from_slice(&1u16.to_be_bytes());
@@ -320,7 +431,7 @@ mod tests {
 
     #[test]
     fn stores_and_serves_ageing_answers() {
-        let cache = DnsCache::new(4);
+        let cache = DnsCache::new(64);
         let req = request("a.example", qtype::A);
         let reply = proto::address_reply(&req, qtype::A, &[1, 2, 3, 4], 60);
         cache.put(&req, &reply);
@@ -331,10 +442,47 @@ mod tests {
 
     #[test]
     fn zero_ttl_is_never_cached() {
-        let cache = DnsCache::new(4);
+        let cache = DnsCache::new(64);
         let req = request("b.example", qtype::A);
         let reply = proto::address_reply(&req, qtype::A, &[1, 2, 3, 4], 0);
         cache.put(&req, &reply);
         assert!(cache.get(&req).is_none());
+    }
+
+    #[test]
+    fn lru_evicts_least_recently_used_entry() {
+        let cache = DnsCache::new(64);
+        for i in 0..64 {
+            let req = request(&format!("h{i}.example"), qtype::A);
+            let reply = proto::address_reply(&req, qtype::A, &[1, 2, 3, 4], 60);
+            cache.put(&req, &reply);
+        }
+        // Touch h0 so h1 becomes the least recently used slot.
+        let h0 = request("h0.example", qtype::A);
+        assert!(cache.get(&h0).is_some());
+
+        let h64 = request("h64.example", qtype::A);
+        cache.put(
+            &h64,
+            &proto::address_reply(&h64, qtype::A, &[1, 2, 3, 4], 60),
+        );
+
+        assert_eq!(cache.stats().size, 64);
+        assert!(cache.get(&h0).is_some(), "touched entry stays resident");
+        assert!(
+            cache.get(&request("h1.example", qtype::A)).is_none(),
+            "oldest untouched entry is evicted"
+        );
+    }
+
+    #[test]
+    fn disabled_cache_skips_storage() {
+        let cache = DnsCache::new(64);
+        cache.set_enabled(false);
+        let req = request("off.example", qtype::A);
+        let reply = proto::address_reply(&req, qtype::A, &[1, 2, 3, 4], 60);
+        cache.put(&req, &reply);
+        assert!(cache.get(&req).is_none());
+        assert_eq!(cache.stats().size, 0);
     }
 }

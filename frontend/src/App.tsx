@@ -109,7 +109,8 @@ export function App() {
 
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | undefined;
+    let unlistenQuery: { current?: () => void } = {};
+    let unlistenProtection: { current?: () => void } = {};
     ipc
       .onQueryEvent((event) => {
         if (disposed) return;
@@ -118,12 +119,23 @@ export function App() {
       })
       .then((fn) => {
         if (disposed) fn();
-        else unlisten = fn;
+        else unlistenQuery.current = fn;
+      })
+      .catch(() => undefined);
+    ipc
+      .onProtectionChanged((next) => {
+        if (disposed) return;
+        setStatus(next);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenProtection.current = fn;
       })
       .catch(() => undefined);
     return () => {
       disposed = true;
-      unlisten?.();
+      unlistenQuery.current?.();
+      unlistenProtection.current?.();
     };
   }, []);
 
@@ -141,7 +153,7 @@ export function App() {
       const next = await ipc.setProtection(enabled);
       setStatus(next);
       setTelemetry(await ipc.getTelemetry());
-      if (next.message.includes('administrator')) setActionError(next.message);
+      if (enabled && !next.systemDns) setActionError(next.message);
     } catch (err) {
       setActionError(errorMessage(err));
     } finally {
@@ -188,7 +200,7 @@ export function App() {
         currentTab={tab}
         onSelectTab={setTab}
         appVersion={appInfo ? `v${appInfo.version}` : 'v0.5.0'}
-        isProtected={status?.armed ?? false}
+        isProtected={status?.systemDns ?? false}
       />
 
       <div className="flex h-screen min-w-0 flex-1 flex-col overflow-hidden">
@@ -196,13 +208,17 @@ export function App() {
           <div className="min-w-0">
             <h1 className="truncate text-[20px] font-semibold leading-7">{TAB_TITLE[tab]}</h1>
             <p className="truncate text-[12px] leading-4 text-[#8b949e]">
-              {status?.armed ? 'System DNS routed through BlockAds' : 'Protection is off. Windows keeps its own DNS.'}
+              {status?.systemDns
+                ? 'System DNS routed through BlockAds'
+                : status?.armed
+                  ? 'Listening on loopback only. Windows keeps its own DNS.'
+                  : 'Protection is off. Windows keeps its own DNS.'}
             </p>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <NeoBadge tone={status?.armed ? 'active' : 'idle'}>
-              {status?.armed ? 'Protected' : 'Unprotected'}
+            <NeoBadge tone={status?.systemDns ? 'active' : status?.armed ? 'warn' : 'idle'}>
+              {status?.systemDns ? 'Protected' : status?.armed ? 'Loopback only' : 'Unprotected'}
             </NeoBadge>
             <button
               type="button"
@@ -211,7 +227,7 @@ export function App() {
               title="Reload engine state"
               className="flex h-10 w-10 items-center justify-center rounded-full text-[#8b949e] transition-colors hover:bg-[#21262d] hover:text-[#f0f6fc] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#39d353]"
             >
-              <RefreshCw className={`h-4 w-4 ${booting ? 'animate-spin text-[#39d353]' : ''}`} />
+              <RefreshCw aria-hidden="true" className={`h-4 w-4 ${booting ? 'animate-spin text-[#39d353]' : ''}`} />
             </button>
           </div>
         </header>
@@ -220,7 +236,7 @@ export function App() {
           {bootError && !showSplash ? (
             <div className="mx-auto mt-16 max-w-md rounded-2xl bg-[#3f1518] p-5">
               <div className="flex items-center gap-2 text-[14px] font-semibold text-[#fca5a5]">
-                <AlertTriangle className="h-4 w-4" />
+                <AlertTriangle aria-hidden="true" className="h-4 w-4" />
                 Engine link failed
               </div>
               <p className="mt-2 text-[13px] leading-5 text-[#f0f6fc]">{bootError}</p>

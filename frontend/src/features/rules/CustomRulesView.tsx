@@ -1,4 +1,4 @@
-﻿import { useState } from 'react';
+import { useState } from 'react';
 import { NeoCard } from '../../components/NeoCard';
 import { NeoBadge } from '../../components/NeoBadge';
 import { NeoButton } from '../../components/NeoButton';
@@ -12,7 +12,7 @@ interface CustomRulesViewProps {
 }
 
 const FIELD =
-  'w-full rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#6e7681] focus:border-[#39d353]';
+  'w-full rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#8b949e] focus:border-[#39d353]';
 
 export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewProps) {
   const [tab, setTab] = useState<'rules' | 'rewrites'>('rules');
@@ -276,7 +276,7 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
                     <div className="flex flex-wrap items-center gap-2 text-[13px]">
                       <NeoBadge tone="info">{rule.type}</NeoBadge>
                       <span className="text-[#f0f6fc]">{rule.domain}</span>
-                      <span className="text-[#6e7681]">to</span>
+                      <span className="text-[#8b949e]">to</span>
                       <span className="text-[#86efac]">{rule.target}</span>
                     </div>
                     <NeoButton

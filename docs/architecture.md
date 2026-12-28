@@ -1,4 +1,6 @@
-# BlockAds Desktop — Architecture Specification
+# BlockAds Desktop: Architecture Specification
+
+> Note: This document records the original Go/Wails v2 architecture specification. The current implementation lives in `src-tauri/` (Rust + Tauri v2 + `rusqlite`); see [`README.md`](../README.md) for the live stack.
 
 ## 1. System Overview
 
@@ -70,10 +72,10 @@ The architecture is divided into two decoupled components:
 - **Lifecycle**: Runs independently of user login as a Windows Service (`golang.org/x/sys/windows/svc`) or headless process.
 - **Resource Footprint**: Minimal memory (< 25 MB RAM idle), zero WebView2 runtime, near 0% CPU.
 - **Responsibilities**:
-  1. **DNS Server (`internal/dnsengine/server.go` — Implemented in Milestone 02)**: Binds loopback listeners (`127.0.0.1:5353` / `53`) on both UDP and TCP.
-  2. **Protocol Handler (`internal/dnsengine/handler.go` — Implemented in Milestone 02)**: Enforces single question, Opcode, ClassINET, and sinkhole generation without fabricated records.
-  3. **Domain Matcher (`internal/filters/matcher.go` — Implemented in Milestone 02)**: Evaluates queries against reversed-label trie with strict label boundaries and atomic hot-reload.
-  4. **DNS Cache & Failure Cache (`internal/cache/` — Implemented in Milestone 04A & 04A.1)**:
+  1. **DNS Server (`internal/dnsengine/server.go`, Implemented in Milestone 02)**: Binds loopback listeners (`127.0.0.1:5353` / `53`) on both UDP and TCP.
+  2. **Protocol Handler (`internal/dnsengine/handler.go`, Implemented in Milestone 02)**: Enforces single question, Opcode, ClassINET, and sinkhole generation without fabricated records.
+  3. **Domain Matcher (`internal/filters/matcher.go`, Implemented in Milestone 02)**: Evaluates queries against reversed-label trie with strict label boundaries and atomic hot-reload.
+  4. **DNS Cache & Failure Cache (`internal/cache/`, Implemented in Milestone 04A & 04A.1)**:
      - **DNS Response Cache (`DNSCache`)**:
        - Bounded in-memory LRU cache with deterministic eviction at `MaxEntries`.
        - Explicit cache key (`Key{Name, Qtype, Qclass, DO, CD}`) isolating queries by canonical lowercase name, record type, class, EDNS0 DNSSEC OK flag, and Checking Disabled bit.
@@ -88,20 +90,19 @@ The architecture is divided into two decoupled components:
        - Bounded short TTL (1s - 300s, default 5s) preventing query storms while allowing automatic recovery.
        - Reports structured `cached resolution failure (RFC 9520)` diagnostics with 0ms upstream latency.
      - Thread-safe statistics reporting (`Hits`, `Misses`, `Expirations`, `Evictions`, `Size`, `Capacity`).
-  5. **DNS Rewrites Subsystem (`internal/rewrites/` — Implemented in Milestone 04B.1)**:
+  5. **DNS Rewrites Subsystem (`internal/rewrites/`, Implemented in Milestone 04B.1)**:
      - Custom local DNS mapping engine supporting exact and wildcard domain patterns (e.g. `nas.home.arpa A 192.168.18.11`, `*.lab.home.arpa A 10.10.10.10`).
      - CNAME alias resolution with chained target lookups and loop detection (visited tracking + 8-hop depth cap returning SERVFAIL on circular chains).
      - RFC 1034 NODATA synthesis when a domain exists in local rewrites but the requested query type is unconfigured, preventing local private names from leaking to public upstream resolvers.
      - Evaluated in `ServeDNS` prior to blocklists and prior to the DNS response cache, ensuring immediate local resolution without stale cache interference.
-  6. **SafeSearch Policies Subsystem (internal/safesearch/ — Implemented in Milestone 04B.4A)**:
-     - Extensible provider registry with verified canonical CNAME targets (Google -> orcesafesearch.google.com, Bing -> strict.bing.com, DuckDuckGo -> safe.duckduckgo.com, YouTube -> 
-estrict.youtube.com).
+  6. **SafeSearch Policies Subsystem (`internal/safesearch/`, Implemented in Milestone 04B.4A)**:
+     - Extensible provider registry with verified canonical CNAME targets (Google -> `forcesafesearch.google.com`, Bing -> `strict.bing.com`, DuckDuckGo -> `safe.duckduckgo.com`, YouTube -> `restrict.youtube.com`).
      - Yandex marked unsupported for CNAME rewrite mechanism (requires dedicated resolver IP 77.88.8.7).
-     - Persistent policy storage via SQLite Migration v2 (safesearch_policies table).
+     - Persistent policy storage via SQLite Migration v2 (`safesearch_policies` table).
      - Reconciled into active in-memory Rewriter with strict precedence: explicit user rewrites > SafeSearch rules > filter lists > cache.
      - Integrated cache flushing: toggling provider policies automatically invalidates affected DNS cache entries.
-  7. **Safe Browsing Threat Feeds (internal/safebrowsing/ — Planned in Milestone 04B.4B)**: Blocks malware, phishing, and scam domains.
-  7. **Upstream DoH (`internal/upstream/` — Implemented in Milestone 03)**:
+  7. **Safe Browsing Threat Feeds (`internal/safebrowsing/`, Planned in Milestone 04B.4B)**: Blocks malware, phishing, and scam domains.
+  8. **Upstream DoH (`internal/upstream/`, Implemented in Milestone 03)**:
      - Resolves permitted user queries exclusively over DNS-over-HTTPS (RFC 8484).
      - **Bootstrap DNS vs. Plaintext Fallback**:
        - *Bootstrap DNS*: Strictly used to resolve the DoH endpoint hostname (e.g. `dns.caliph.dev`) when initializing or recovering connections. A plaintext bootstrap query is acknowledged as plaintext DNS; therefore, bootstrap resolvers are user-configurable (defaulting to standard public resolvers like `1.1.1.1` and `8.8.8.8`) or can be bypassed if the user configures an IP literal DoH endpoint.
@@ -109,8 +110,8 @@ estrict.youtube.com).
        - *Endpoint IP Rotation & Recovery*: Resolved DoH server IPs are cached. If connections fail, the client refreshes the bootstrap resolution to handle upstream IP rotation.
        - *Zero User-Query Plaintext Fallback*: General user browsing queries are **never** forwarded to unencrypted DNS. If DoH resolution fails or times out, the handler returns `SERVFAIL`.
      - **TLS Negotiation**: Uses standard secure TLS negotiation (`MinVersion: tls.VersionTLS12`, negotiating TLS 1.3 whenever supported by client and server) with system root CA certificates and strict hostname verification, avoiding artificial TLS 1.3-only restrictions that break compatibility.
-  7. **Privileged System Configuration (`internal/platform/` — Planned in Milestone 05)**: Configures Windows network adapters, stores configuration snapshots, and provides recovery fail-safes.
-  8. **IPC Server (Planned in Milestone 06)**: Serves telemetry, statistics, and configuration commands to the desktop UI.
+  9. **Privileged System Configuration (`internal/platform/`, Planned in Milestone 05)**: Configures Windows network adapters, stores configuration snapshots, and provides recovery fail-safes.
+  10. **IPC Server (Planned in Milestone 06)**: Serves telemetry, statistics, and configuration commands to the desktop UI.
 
 ### B. BlockAds Desktop UI (`BlockAds-Desktop.exe`)
 - **Lifecycle**: Starts in the interactive user desktop session. Can be launched on login or on-demand.
@@ -118,7 +119,7 @@ estrict.youtube.com).
 - **Decoupling**: Can be opened, closed, or restarted at any time without stopping or degrading background DNS filtering.
 - **Protection State Invariant**: Never displays "Protected" as a cosmetic assumption; verifies active IPC connection, loopback socket binding, and upstream DoH health before reporting protection status.
 
-### C. Secure Inter-Process Communication (IPC — Planned in Milestone 06)
+### C. Secure Inter-Process Communication (IPC, Planned in Milestone 06)
 - **Transport**: Windows Named Pipe (`\\.\pipe\BlockAdsDesktopPipe`).
 - **Security & Authorization**:
   - Protected with a Windows Security Descriptor / Discretionary Access Control List (DACL).
@@ -127,7 +128,7 @@ estrict.youtube.com).
   - The desktop client continuously monitors pipe health.
   - If the service restarts or the client launches before the service is ready, the client enters a reconnecting state with exponential backoff, updating the UI accordingly.
 
-### D. Native Windows System Tray (`internal/tray/` — Planned in Milestone 07)
+### D. Native Windows System Tray (`internal/tray/`, Planned in Milestone 07)
 - **Zero-CGO Pure-Go Implementation**:
   - Standard Go systray packages (`getlantern/systray`, `energye/systray`) require CGO and a MinGW C compiler, and can cause runtime thread deadlocks with Wails event loops.
   - BlockAds Desktop will use native Win32 API calls (`Shell_NotifyIconW`, `CreatePopupMenu`, `TrackPopupMenuEx`) via `golang.org/x/sys/windows`.
@@ -147,7 +148,7 @@ estrict.youtube.com).
 
 ## 3. AdGuard Home-Inspired Feature Subsystems (Planned for Milestone 04)
 
-### A. Filter List Subscriptions & Atomic Synchronization (`internal/filtermanager/` — Implemented in Milestone 04B.3)
+### A. Filter List Subscriptions & Atomic Synchronization (`internal/filtermanager/`, Implemented in Milestone 04B.3)
 - **Safe Downloader (`client.go`)**:
   - Enforces HTTPS by default; validates syntax and target hosts before any network I/O.
   - Bounded redirect policy (maximum 5 hops) with strict HTTPS-to-HTTP downgrade rejection (`ErrRedirectDowngrade`).
@@ -193,7 +194,7 @@ estrict.youtube.com).
 - **TTL Governance**: Clamps minimum TTL (preventing overly aggressive upstream querying) and caps maximum TTL (ensuring timely DNS updates).
 - **Metrics**: Real-time tracking of cache hits, cache misses, hit ratio, and upstream round-trip latency.
 
-### E. Persistent Storage & Query History (`internal/storage/` — Implemented in Milestone 04B.2)
+### E. Persistent Storage & Query History (`internal/storage/`, Implemented in Milestone 04B.2)
 - **Zero-CGO SQLite Engine**:
   - Implemented using `modernc.org/sqlite v1.36.0` (BSD-3-Clause license, pure Go, zero CGO requirement).
   - Guarantees 100% reproducible builds and frictionless Windows native binary compilation without MinGW or external toolchains.

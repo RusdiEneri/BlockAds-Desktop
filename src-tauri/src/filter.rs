@@ -1,10 +1,9 @@
 //! Filter list parsing and the reversed-label domain index.
 //!
-//! A query is blocked when the longest label-suffix match in the index says
-//! BLOCK. Allow rules at the same depth win over block rules, which is the
-//! behaviour the previous Go engine relied on and the one written into the
-//! architecture document.
+//! Longest label-suffix match wins. At equal depth, custom rules override
+//! subscription rules, and allow beats block within the same priority tier.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::sync::Arc;
@@ -98,31 +97,43 @@ impl MatchResult {
     }
 }
 
-/// Node in the reversed-label trie. Cheap to build, cheap to walk, and
-/// immutable once published behind an `Arc`, so readers never lock.
+#[derive(Clone, Copy)]
+struct RuleRef {
+    source_id: u32,
+    is_custom: bool,
+}
+
+/// Compact node storing only interned source indices instead of duplicating
+/// domain and source strings across hundreds of thousands of entries.
 #[derive(Default)]
 struct Node {
-    children: HashMap<String, Node>,
-    allow: Option<(String, String)>,
-    block: Option<(String, String)>,
+    children: HashMap<Box<str>, Node>,
+    allow: Option<RuleRef>,
+    block: Option<RuleRef>,
 }
 
 impl Node {
-    fn verdict(&self) -> Option<(Action, &str, &str)> {
-        // Same-depth tie break: allow wins.
-        if let Some((domain, source)) = &self.allow {
-            return Some((Action::Allow, domain, source));
+    fn verdict(&self) -> Option<(Action, u32)> {
+        match (self.allow, self.block) {
+            (Some(allow), Some(block)) => {
+                if block.is_custom && !allow.is_custom {
+                    Some((Action::Block, block.source_id))
+                } else {
+                    Some((Action::Allow, allow.source_id))
+                }
+            }
+            (Some(allow), None) => Some((Action::Allow, allow.source_id)),
+            (None, Some(block)) => Some((Action::Block, block.source_id)),
+            (None, None) => None,
         }
-        if let Some((domain, source)) = &self.block {
-            return Some((Action::Block, domain, source));
-        }
-        None
     }
 }
 
 #[derive(Default)]
 pub struct Matcher {
     root: Node,
+    sources: Vec<Box<str>>,
+    source_ids: HashMap<Box<str>, u32>,
     rule_count: usize,
     domain_count: usize,
 }
@@ -136,27 +147,58 @@ impl Matcher {
         self.rule_count
     }
 
-    /// Unique domains actually inserted, the number the UI reports as
-    /// "covered domains" for the active index.
     pub fn domain_count(&self) -> usize {
         self.domain_count
     }
 
+    fn intern_source(&mut self, source: &str) -> u32 {
+        if let Some(&id) = self.source_ids.get(source) {
+            return id;
+        }
+        let id = self.sources.len() as u32;
+        let boxed: Box<str> = source.into();
+        self.sources.push(boxed.clone());
+        self.source_ids.insert(boxed, id);
+        id
+    }
+
+    fn insert_canonical(&mut self, canonical: &str, action: Action, source: &str) -> bool {
+        if canonical.is_empty() {
+            return false;
+        }
+        let source_id = self.intern_source(source);
+        let is_custom = source == "custom";
+        let rule_ref = RuleRef {
+            source_id,
+            is_custom,
+        };
+        let mut node = &mut self.root;
+        for label in canonical.rsplit('.') {
+            if !node.children.contains_key(label) {
+                node.children.insert(label.into(), Node::default());
+            }
+            node = node.children.get_mut(label).expect("child node inserted");
+        }
+        let slot = match action {
+            Action::Allow => &mut node.allow,
+            Action::Block => &mut node.block,
+        };
+        match slot {
+            Some(existing) if existing.is_custom && !is_custom => false,
+            Some(_) => false,
+            None => {
+                *slot = Some(rule_ref);
+                self.rule_count += 1;
+                true
+            }
+        }
+    }
+
     pub fn insert(&mut self, domain: &str, action: Action, source: &str) {
         let canonical = canonical_domain(domain);
-        if canonical.is_empty() {
-            return;
+        if self.insert_canonical(&canonical, action, source) {
+            self.domain_count += 1;
         }
-        let mut node = &mut self.root;
-        for label in canonical.split('.').rev() {
-            node = node.children.entry(label.to_string()).or_default();
-        }
-        let entry = (canonical, source.to_string());
-        match action {
-            Action::Allow => node.allow = Some(entry),
-            Action::Block => node.block = Some(entry),
-        }
-        self.rule_count += 1;
     }
 
     pub fn from_rules<'a, I>(rules: I) -> Arc<Self>
@@ -164,43 +206,52 @@ impl Matcher {
         I: IntoIterator<Item = (&'a str, Action, &'a str)>,
     {
         let mut matcher = Matcher::new();
-        let mut seen: HashSet<(String, bool)> = HashSet::new();
         for (domain, action, source) in rules {
-            let canonical = canonical_domain(domain);
-            if canonical.is_empty() {
+            let trimmed = domain.trim().trim_end_matches('.');
+            if trimmed.is_empty() {
                 continue;
             }
-            let is_allow = action == Action::Allow;
-            if seen.insert((canonical.clone(), is_allow)) {
-                matcher.insert(&canonical, action, source);
+            let canonical: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(trimmed.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(trimmed)
+            };
+            if matcher.insert_canonical(&canonical, action, source) {
+                matcher.domain_count += 1;
             }
         }
-        matcher.domain_count = seen.len();
         Arc::new(matcher)
     }
 
     pub fn match_domain(&self, domain: &str) -> MatchResult {
-        let canonical = canonical_domain(domain);
-        if canonical.is_empty() {
+        let trimmed = domain.trim().trim_end_matches('.');
+        if trimmed.is_empty() {
             return MatchResult::pass();
         }
-        let labels: Vec<&str> = canonical.split('.').collect();
+        let canonical: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(trimmed.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(trimmed)
+        };
         let mut node = &self.root;
-        let mut best: Option<(Action, String, String)> = None;
-        for label in labels.iter().rev() {
-            match node.children.get(*label) {
+        let mut best: Option<(Action, usize, u32)> = None;
+        let mut suffix_start = canonical.len();
+        for label in canonical.rsplit('.') {
+            suffix_start = suffix_start.saturating_sub(label.len());
+            match node.children.get(label) {
                 Some(child) => node = child,
                 None => break,
             }
-            if let Some((action, domain, source)) = node.verdict() {
-                best = Some((action, domain.to_string(), source.to_string()));
+            if let Some((action, source_id)) = node.verdict() {
+                best = Some((action, suffix_start, source_id));
             }
+            suffix_start = suffix_start.saturating_sub(1);
         }
         match best {
-            Some((action, matched_domain, source)) => MatchResult {
+            Some((action, start, source_id)) => MatchResult {
                 action: Some(action),
-                matched_domain,
-                source,
+                matched_domain: canonical[start..].to_string(),
+                source: self.sources[source_id as usize].to_string(),
             },
             None => MatchResult::pass(),
         }
@@ -230,11 +281,9 @@ fn syntactically_valid(domain: &str) -> std::result::Result<(), String> {
     if domain.len() > 253 {
         return Err("domain exceeds 253 characters".into());
     }
-    let labels: Vec<&str> = domain.split('.').collect();
-    if labels.len() < 2 {
-        return Err("single-label domain without TLD".into());
-    }
-    for label in labels {
+    let mut label_count = 0usize;
+    for label in domain.split('.') {
+        label_count += 1;
         if label.is_empty() {
             return Err("empty label in domain".into());
         }
@@ -247,6 +296,9 @@ fn syntactically_valid(domain: &str) -> std::result::Result<(), String> {
         {
             return Err("invalid characters in domain label".into());
         }
+    }
+    if label_count < 2 {
+        return Err("single-label domain without TLD".into());
     }
     Ok(())
 }
@@ -324,10 +376,10 @@ pub fn parse_filter_list<R: BufRead>(reader: R, format: Format) -> ParseResult {
             continue;
         }
 
-        // Inline comment: "0.0.0.0 ads.example # tracker"
+        // Inline comment preceded by whitespace: "0.0.0.0 ads.example # tracker"
         let mut payload = trimmed;
         if let Some(idx) = payload.find(['#', '!']) {
-            if idx > 0 && payload.as_bytes()[idx - 1] == b' ' {
+            if idx > 0 && payload.as_bytes()[idx - 1].is_ascii_whitespace() {
                 payload = payload[..idx].trim();
             }
         }
@@ -336,11 +388,13 @@ pub fn parse_filter_list<R: BufRead>(reader: R, format: Format) -> ParseResult {
             continue;
         }
 
-        let fields: Vec<&str> = payload.split_whitespace().collect();
-        let mut active = format;
-        if active == Format::Auto {
-            let first = fields[0];
-            active = if first.parse::<std::net::Ipv4Addr>().is_ok()
+        let mut tokens = payload.split_whitespace();
+        let Some(first) = tokens.next() else {
+            result.stats.skipped += 1;
+            continue;
+        };
+        let active = if format == Format::Auto {
+            if first.parse::<std::net::Ipv4Addr>().is_ok()
                 || first.parse::<std::net::Ipv6Addr>().is_ok()
             {
                 Format::Hosts
@@ -351,8 +405,10 @@ pub fn parse_filter_list<R: BufRead>(reader: R, format: Format) -> ParseResult {
                 Format::Adblock
             } else {
                 Format::Plain
-            };
-        }
+            }
+        } else {
+            format
+        };
 
         let mut accept = |domain: String, action: Action, source: &'static str| {
             if !seen.insert((domain.clone(), action)) {
@@ -371,20 +427,7 @@ pub fn parse_filter_list<R: BufRead>(reader: R, format: Format) -> ParseResult {
 
         match active {
             Format::Hosts => {
-                if fields.len() < 2 {
-                    if fields[0].parse::<std::net::IpAddr>().is_ok() {
-                        result.stats.skipped += 1;
-                    } else {
-                        result.stats.warnings += 1;
-                        result.warnings.push(ParseWarning {
-                            line: line_num,
-                            content: raw_line.clone(),
-                            reason: "hosts line missing domain target".into(),
-                        });
-                    }
-                    continue;
-                }
-                if fields[0].parse::<std::net::IpAddr>().is_err() {
+                if first.parse::<std::net::IpAddr>().is_err() {
                     result.stats.warnings += 1;
                     result.warnings.push(ParseWarning {
                         line: line_num,
@@ -393,7 +436,9 @@ pub fn parse_filter_list<R: BufRead>(reader: R, format: Format) -> ParseResult {
                     });
                     continue;
                 }
-                for field in &fields[1..] {
+                let mut saw_target = false;
+                for field in tokens {
+                    saw_target = true;
                     let cleaned = canonical_domain(field);
                     if is_ignored_host(&cleaned) {
                         result.stats.skipped += 1;
@@ -405,11 +450,14 @@ pub fn parse_filter_list<R: BufRead>(reader: R, format: Format) -> ParseResult {
                             result.stats.warnings += 1;
                             result.warnings.push(ParseWarning {
                                 line: line_num,
-                                content: (*field).to_string(),
+                                content: field.to_string(),
                                 reason,
                             });
                         }
                     }
+                }
+                if !saw_target {
+                    result.stats.skipped += 1;
                 }
             }
             Format::Adblock => match parse_adblock_line(payload) {
@@ -425,7 +473,7 @@ pub fn parse_filter_list<R: BufRead>(reader: R, format: Format) -> ParseResult {
                 (None, None) => result.stats.skipped += 1,
             },
             _ => {
-                if fields.len() > 1 {
+                if tokens.next().is_some() {
                     result.stats.warnings += 1;
                     result.warnings.push(ParseWarning {
                         line: line_num,
@@ -434,7 +482,7 @@ pub fn parse_filter_list<R: BufRead>(reader: R, format: Format) -> ParseResult {
                     });
                     continue;
                 }
-                let cleaned = canonical_domain(fields[0]);
+                let cleaned = canonical_domain(first);
                 if is_ignored_host(&cleaned) {
                     result.stats.skipped += 1;
                     continue;
@@ -467,7 +515,7 @@ mod tests {
 
     #[test]
     fn hosts_and_plain_entries_are_collected() {
-        let out = parse("0.0.0.0 ads.example.com\n127.0.0.1 localhost\n\ntracker.net\n");
+        let out = parse("0.0.0.0 ads.example.com\t# inline\n127.0.0.1 localhost\n\ntracker.net\n");
         let domains: Vec<_> = out.rules.iter().map(|r| r.domain.as_str()).collect();
         assert_eq!(domains, vec!["ads.example.com", "tracker.net"]);
     }
@@ -476,22 +524,34 @@ mod tests {
     fn deepest_match_wins_and_allow_beats_block_at_same_depth() {
         let matcher = Matcher::from_rules([
             ("example.com", Action::Block, "list"),
-            ("safe.example.com", Action::Allow, "custom"),
+            ("safe.example.com", Action::Allow, "list"),
             ("deep.safe.example.com", Action::Block, "list"),
         ]);
-        assert_eq!(
-            matcher.match_domain("www.example.com").action,
-            Some(Action::Block)
-        );
-        assert_eq!(
-            matcher.match_domain("safe.example.com").action,
-            Some(Action::Allow)
-        );
+        let hit = matcher.match_domain("www.example.com");
+        assert_eq!(hit.action, Some(Action::Block));
+        assert_eq!(hit.matched_domain, "example.com");
+        assert_eq!(hit.source, "list");
+
+        let allow = matcher.match_domain("SAFE.example.com.");
+        assert_eq!(allow.action, Some(Action::Allow));
+        assert_eq!(allow.matched_domain, "safe.example.com");
+
         assert_eq!(
             matcher.match_domain("deep.safe.example.com").action,
             Some(Action::Block)
         );
         assert_eq!(matcher.match_domain("example.com.evil.org").action, None);
+    }
+
+    #[test]
+    fn custom_block_overrides_subscription_allow_at_same_depth() {
+        let matcher = Matcher::from_rules([
+            ("override.example.com", Action::Block, "custom"),
+            ("override.example.com", Action::Allow, "adblock-list"),
+        ]);
+        let hit = matcher.match_domain("override.example.com");
+        assert_eq!(hit.action, Some(Action::Block));
+        assert_eq!(hit.source, "custom");
     }
 
     #[test]

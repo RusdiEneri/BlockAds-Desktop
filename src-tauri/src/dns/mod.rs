@@ -10,13 +10,13 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::filter::{Action, Matcher};
 use crate::upstream::DoHResolver;
 
 use self::cache::UpstreamFailure;
-use self::proto::{qtype, rcode};
+use self::proto::{qtype, rcode, Request};
 use self::rewrite::Rewriter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,22 +64,53 @@ pub struct EngineCounters {
 }
 
 impl EngineCounters {
-    pub fn record(&self, decision: Decision, cache_hit: bool) {
+    pub fn record(&self, decision: Decision, cache_outcome: Option<bool>) {
         self.total.fetch_add(1, Ordering::Relaxed);
         match decision {
             Decision::Blocked => self.blocked.fetch_add(1, Ordering::Relaxed),
             Decision::Allowed => self.allowed.fetch_add(1, Ordering::Relaxed),
             Decision::Failed => self.failed.fetch_add(1, Ordering::Relaxed),
         };
-        if cache_hit {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        if let Some(hit) = cache_outcome {
+            if hit {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.cache_misses.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
 
 pub type Observer = Arc<dyn Fn(QueryEvent) + Send + Sync>;
+
+/// Metadata needed to complete an upstream lookup on a worker thread.
+pub struct UpstreamTask {
+    pub request: Request,
+    pub domain: String,
+    pub query_type: String,
+    pub allow_rule: String,
+    pub upstream: Arc<DoHResolver>,
+}
+
+/// Outcome of the non-blocking local resolution stage.
+pub enum FastPath {
+    Reply(Vec<u8>),
+    Upstream(UpstreamTask),
+}
+
+struct EventDetails {
+    decision: Decision,
+    latency_ms: u32,
+    filter_rule: String,
+    reason: String,
+    rcode: u8,
+}
+
+#[derive(Clone, Copy)]
+struct QuerySource<'a> {
+    client_ip: &'a str,
+    protocol: &'static str,
+}
 
 pub struct Resolver {
     matcher: RwLock<Arc<Matcher>>,
@@ -90,6 +121,7 @@ pub struct Resolver {
     breaker: Breaker,
     filtering_enabled: AtomicBool,
     sinkhole_ttl: u32,
+    next_event_id: AtomicU64,
     counters: Arc<EngineCounters>,
     observer: RwLock<Option<Observer>>,
 }
@@ -105,6 +137,7 @@ impl Resolver {
             breaker: Breaker::new(),
             filtering_enabled: AtomicBool::new(true),
             sinkhole_ttl: 60,
+            next_event_id: AtomicU64::new(1),
             counters: Arc::new(EngineCounters::default()),
             observer: RwLock::new(None),
         }
@@ -159,6 +192,10 @@ impl Resolver {
         self.filtering_enabled.load(Ordering::Relaxed)
     }
 
+    pub fn set_cache_enabled(&self, enabled: bool) {
+        self.cache.set_enabled(enabled);
+    }
+
     pub fn flush(&self) {
         self.cache.flush();
         self.failure.flush();
@@ -170,69 +207,95 @@ impl Resolver {
     }
 
     pub fn breaker_open(&self) -> bool {
-        !self.breaker.allow()
+        self.breaker.is_open()
     }
 
-    fn publish(&self, event: QueryEvent) {
-        self.counters
-            .record(event.decision, event.reason.starts_with("cache hit"));
+    fn next_id(&self) -> u64 {
+        self.next_event_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn publish(&self, event: QueryEvent, cache_outcome: Option<bool>) {
+        self.counters.record(event.decision, cache_outcome);
         if let Some(observer) = self.observer.read().as_ref() {
             observer(event);
         }
     }
 
-    /// Synchronous entry point used by the UDP/TCP listener and by the
-    /// dashboard's manual probe. Blocking is fine: each socket has its own
-    /// worker.
-    pub fn handle(&self, raw: &[u8], client_ip: &str, protocol: &'static str) -> Vec<u8> {
+    fn make_event(
+        &self,
+        domain: String,
+        query_type: String,
+        source: QuerySource<'_>,
+        details: EventDetails,
+    ) -> QueryEvent {
+        QueryEvent {
+            id: self.next_id(),
+            timestamp: crate::util::now_rfc3339(),
+            domain,
+            client_ip: source.client_ip.to_string(),
+            query_type,
+            decision: details.decision,
+            latency_ms: details.latency_ms,
+            filter_rule: details.filter_rule,
+            reason: details.reason,
+            protocol: source.protocol,
+            rcode: details.rcode,
+        }
+    }
+
+    /// Run rewrites, blocklists, cache lookup, failure damping, and breaker
+    /// checks without touching the network.
+    pub fn handle_fast(&self, raw: &[u8], client_ip: &str, protocol: &'static str) -> FastPath {
         let Some(request) = proto::parse_request(raw) else {
-            return Vec::new();
+            return FastPath::Reply(Vec::new());
         };
-        let now_ms = crate::util::unix_now_millis();
         let domain = crate::util::canonical_domain(&request.question.name);
         let query_type = qtype::name(request.question.qtype);
-        let base =
-            |decision: Decision, latency_ms: u32, rule: String, reason: String, rcode: u8| {
-                QueryEvent {
-                    id: now_ms,
-                    timestamp: crate::util::now_rfc3339(),
-                    domain: domain.clone(),
-                    client_ip: client_ip.to_string(),
-                    query_type: query_type.clone(),
-                    decision,
-                    latency_ms,
-                    filter_rule: rule,
-                    reason,
-                    protocol,
-                    rcode,
-                }
-            };
+        let source = QuerySource {
+            client_ip,
+            protocol,
+        };
 
         if let Err(rcode) = proto::request_supported(&request) {
             let reply = proto::error_reply(&request, rcode);
-            self.publish(base(
-                Decision::Failed,
-                0,
-                String::new(),
-                "malformed request rejected".into(),
-                rcode,
-            ));
-            return reply;
+            self.publish(
+                self.make_event(
+                    domain,
+                    query_type,
+                    source,
+                    EventDetails {
+                        decision: Decision::Failed,
+                        latency_ms: 0,
+                        filter_rule: String::new(),
+                        reason: "malformed request rejected".into(),
+                        rcode,
+                    },
+                ),
+                None,
+            );
+            return FastPath::Reply(reply);
         }
 
-        // 1. Local rewrites win over everything, including blocklists.
+        // Local rewrites win over blocklists and cache.
         if let Some(reply) = self.rewriter.read().rewrite(&request) {
-            self.publish(base(
-                Decision::Allowed,
-                0,
-                String::new(),
-                "matched local DNS rewrite".into(),
-                rcode::NOERROR,
-            ));
-            return reply;
+            self.publish(
+                self.make_event(
+                    domain,
+                    query_type,
+                    source,
+                    EventDetails {
+                        decision: Decision::Allowed,
+                        latency_ms: 0,
+                        filter_rule: String::new(),
+                        reason: "matched local DNS rewrite".into(),
+                        rcode: rcode::NOERROR,
+                    },
+                ),
+                None,
+            );
+            return FastPath::Reply(reply);
         }
 
-        // 2. Blocklist verdict.
         let verdict = if self.filtering_enabled() {
             self.matcher.read().match_domain(&domain)
         } else {
@@ -240,127 +303,216 @@ impl Resolver {
         };
         if verdict.is_block() {
             let reply = proto::sinkhole_reply(&request, self.sinkhole_ttl);
-            self.publish(base(
-                Decision::Blocked,
-                0,
-                verdict.matched_domain.clone(),
-                if verdict.source.is_empty() {
-                    "matched block rule".into()
-                } else {
-                    format!("matched block rule from {}", verdict.source)
-                },
-                rcode::NOERROR,
-            ));
-            return reply;
+            let reason = if verdict.source.is_empty() {
+                "matched block rule".into()
+            } else {
+                format!("matched block rule from {}", verdict.source)
+            };
+            self.publish(
+                self.make_event(
+                    domain,
+                    query_type,
+                    source,
+                    EventDetails {
+                        decision: Decision::Blocked,
+                        latency_ms: 0,
+                        filter_rule: verdict.matched_domain,
+                        reason,
+                        rcode: rcode::NOERROR,
+                    },
+                ),
+                None,
+            );
+            return FastPath::Reply(reply);
         }
         let allow_rule = if verdict.action == Some(Action::Allow) {
-            verdict.matched_domain.clone()
+            verdict.matched_domain
         } else {
             String::new()
         };
 
-        // 3. Cache.
         if let Some(mut cached) = self.cache.get(&request) {
             proto::set_id(&mut cached, request.header.id);
             proto::apply_question_case(&mut cached, &request);
+            let cached_rcode = cached.get(3).map(|b| b & 0x0F).unwrap_or(rcode::NOERROR);
             let reason = if allow_rule.is_empty() {
                 "cache hit".to_string()
             } else {
                 format!("cache hit (allow rule {allow_rule})")
             };
-            self.publish(base(
-                Decision::Allowed,
-                0,
-                allow_rule,
-                reason,
-                rcode::NOERROR,
-            ));
-            return cached;
+            self.publish(
+                self.make_event(
+                    domain,
+                    query_type,
+                    source,
+                    EventDetails {
+                        decision: Decision::Allowed,
+                        latency_ms: 0,
+                        filter_rule: allow_rule,
+                        reason,
+                        rcode: cached_rcode,
+                    },
+                ),
+                Some(true),
+            );
+            return FastPath::Reply(cached);
         }
 
-        // 4. Recent failure cache (RFC 9520 style damping).
         if self.failure.get(&request).is_some() {
             let reply = proto::error_reply(&request, rcode::SERVFAIL);
-            self.publish(base(
-                Decision::Failed,
-                0,
-                allow_rule,
-                "cached upstream failure".into(),
-                rcode::SERVFAIL,
-            ));
-            return reply;
+            self.publish(
+                self.make_event(
+                    domain,
+                    query_type,
+                    source,
+                    EventDetails {
+                        decision: Decision::Failed,
+                        latency_ms: 0,
+                        filter_rule: allow_rule,
+                        reason: "cached upstream failure".into(),
+                        rcode: rcode::SERVFAIL,
+                    },
+                ),
+                Some(false),
+            );
+            return FastPath::Reply(reply);
         }
 
-        // 5. Upstream. No plaintext fallback: if DoH is unusable, SERVFAIL.
+        // No plaintext fallback: SERVFAIL when DoH is unconfigured or open.
         let Some(upstream) = self.upstream.read().clone() else {
             let reply = proto::error_reply(&request, rcode::SERVFAIL);
-            self.publish(base(
-                Decision::Failed,
-                0,
-                allow_rule,
-                "no upstream resolver configured".into(),
-                rcode::SERVFAIL,
-            ));
-            return reply;
+            self.publish(
+                self.make_event(
+                    domain,
+                    query_type,
+                    source,
+                    EventDetails {
+                        decision: Decision::Failed,
+                        latency_ms: 0,
+                        filter_rule: allow_rule,
+                        reason: "no upstream resolver configured".into(),
+                        rcode: rcode::SERVFAIL,
+                    },
+                ),
+                Some(false),
+            );
+            return FastPath::Reply(reply);
         };
 
         if !self.breaker.allow() {
             let reply = proto::error_reply(&request, rcode::SERVFAIL);
-            self.publish(base(
-                Decision::Failed,
-                0,
-                allow_rule,
-                "upstream circuit breaker open".into(),
-                rcode::SERVFAIL,
-            ));
-            return reply;
+            self.publish(
+                self.make_event(
+                    domain,
+                    query_type,
+                    source,
+                    EventDetails {
+                        decision: Decision::Failed,
+                        latency_ms: 0,
+                        filter_rule: allow_rule,
+                        reason: "upstream circuit breaker open".into(),
+                        rcode: rcode::SERVFAIL,
+                    },
+                ),
+                Some(false),
+            );
+            return FastPath::Reply(reply);
         }
 
+        FastPath::Upstream(UpstreamTask {
+            request,
+            domain,
+            query_type,
+            allow_rule,
+            upstream,
+        })
+    }
+
+    /// Execute the blocking DoH lookup returned by `handle_fast`.
+    pub fn finish_upstream(
+        &self,
+        task: UpstreamTask,
+        client_ip: &str,
+        protocol: &'static str,
+    ) -> Vec<u8> {
+        let source = QuerySource {
+            client_ip,
+            protocol,
+        };
         let started = std::time::Instant::now();
-        match upstream.resolve(raw) {
+        match task.upstream.resolve(&task.request.raw) {
             Ok((mut reply, rcode)) => {
                 self.breaker.record_success();
                 let latency = started.elapsed().as_millis() as u32;
-                proto::set_id(&mut reply, request.header.id);
-                if rcode == rcode::NOERROR {
-                    self.cache.put(&request, &reply);
-                } else if rcode == rcode::NXDOMAIN {
-                    self.failure.set(&request, UpstreamFailure::Negative);
-                    self.cache.put(&request, &reply);
+                proto::set_id(&mut reply, task.request.header.id);
+                if rcode == rcode::NOERROR || rcode == rcode::NXDOMAIN {
+                    self.cache.put(&task.request, &reply);
                 } else if rcode == rcode::SERVFAIL {
-                    self.failure.set(&request, UpstreamFailure::ServFail);
+                    self.failure.set(&task.request, UpstreamFailure::ServFail);
                 }
                 let decision = if rcode == rcode::SERVFAIL {
                     Decision::Failed
                 } else {
                     Decision::Allowed
                 };
-                let reason = if allow_rule.is_empty() {
+                let reason = if task.allow_rule.is_empty() {
                     format!("resolved upstream in {latency} ms")
                 } else {
-                    format!("allow rule {allow_rule}, resolved upstream in {latency} ms")
+                    format!(
+                        "allow rule {}, resolved upstream in {latency} ms",
+                        task.allow_rule
+                    )
                 };
-                self.publish(base(decision, latency, allow_rule, reason, rcode));
+                self.publish(
+                    self.make_event(
+                        task.domain,
+                        task.query_type,
+                        source,
+                        EventDetails {
+                            decision,
+                            latency_ms: latency,
+                            filter_rule: task.allow_rule,
+                            reason,
+                            rcode,
+                        },
+                    ),
+                    Some(false),
+                );
                 reply
             }
             Err(err) => {
                 self.breaker.record_failure();
-                self.failure.set(&request, UpstreamFailure::Transport);
-                let reply = proto::error_reply(&request, rcode::SERVFAIL);
-                self.publish(base(
-                    Decision::Failed,
-                    started.elapsed().as_millis() as u32,
-                    allow_rule,
-                    format!("upstream failure: {err}"),
-                    rcode::SERVFAIL,
-                ));
+                self.failure.set(&task.request, UpstreamFailure::Transport);
+                let reply = proto::error_reply(&task.request, rcode::SERVFAIL);
+                self.publish(
+                    self.make_event(
+                        task.domain,
+                        task.query_type,
+                        source,
+                        EventDetails {
+                            decision: Decision::Failed,
+                            latency_ms: started.elapsed().as_millis() as u32,
+                            filter_rule: task.allow_rule,
+                            reason: format!("upstream failure: {err}"),
+                            rcode: rcode::SERVFAIL,
+                        },
+                    ),
+                    Some(false),
+                );
                 reply
             }
         }
     }
 
-    /// Answer a probe without touching the network, used by the dashboard's
-    /// "test a domain" control so the operator can see the verdict text.
+    /// Synchronous entry point used by TCP workers and probes.
+    pub fn handle(&self, raw: &[u8], client_ip: &str, protocol: &'static str) -> Vec<u8> {
+        match self.handle_fast(raw, client_ip, protocol) {
+            FastPath::Reply(reply) => reply,
+            FastPath::Upstream(task) => self.finish_upstream(task, client_ip, protocol),
+        }
+    }
+
+    /// Answer a probe without touching the network.
     pub fn explain(&self, domain: &str) -> String {
         let verdict = self.matcher.read().match_domain(domain);
         match verdict.action {
@@ -377,47 +529,77 @@ impl Resolver {
     }
 }
 
-/// Three-state breaker: closed, open with a deadline, half-open after it.
+struct BreakerState {
+    failures: u32,
+    open_until_ms: u64,
+    backoff_ms: u64,
+    probe_in_flight: bool,
+}
+
+/// Three-state circuit breaker: closed, open with exponential backoff, and
+/// single-probe half-open once the deadline elapses.
 pub struct Breaker {
-    failures: AtomicU64,
-    open_until_ms: AtomicU64,
-    backoff_ms: AtomicU64,
+    state: Mutex<BreakerState>,
 }
 
 impl Breaker {
     fn new() -> Self {
         Self {
-            failures: AtomicU64::new(0),
-            open_until_ms: AtomicU64::new(0),
-            backoff_ms: AtomicU64::new(1_000),
+            state: Mutex::new(BreakerState {
+                failures: 0,
+                open_until_ms: 0,
+                backoff_ms: 1_000,
+                probe_in_flight: false,
+            }),
         }
+    }
+
+    pub fn is_open(&self) -> bool {
+        let state = self.state.lock();
+        crate::util::unix_now_millis() < state.open_until_ms
     }
 
     pub fn allow(&self) -> bool {
-        let until = self.open_until_ms.load(Ordering::Relaxed);
-        crate::util::unix_now_millis() >= until
+        let mut state = self.state.lock();
+        if state.open_until_ms == 0 {
+            return true;
+        }
+        let now = crate::util::unix_now_millis();
+        if now < state.open_until_ms || state.probe_in_flight {
+            return false;
+        }
+        // Admit one half-open probe instead of unleashing every queued query.
+        state.probe_in_flight = true;
+        true
     }
 
     pub fn record_success(&self) {
-        self.failures.store(0, Ordering::Relaxed);
-        self.open_until_ms.store(0, Ordering::Relaxed);
-        self.backoff_ms.store(1_000, Ordering::Relaxed);
+        let mut state = self.state.lock();
+        state.failures = 0;
+        state.open_until_ms = 0;
+        state.backoff_ms = 1_000;
+        state.probe_in_flight = false;
     }
 
     pub fn record_failure(&self) {
-        let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if failures < 3 {
+        let mut state = self.state.lock();
+        if state.probe_in_flight {
+            state.probe_in_flight = false;
+            state.backoff_ms = (state.backoff_ms * 2).min(300_000);
+            state.open_until_ms = crate::util::unix_now_millis() + state.backoff_ms;
             return;
         }
-        let backoff = (self.backoff_ms.load(Ordering::Relaxed) * 2).min(300_000);
-        self.backoff_ms.store(backoff, Ordering::Relaxed);
-        let until = crate::util::unix_now_millis() + backoff;
-        self.open_until_ms.store(until, Ordering::Relaxed);
+        state.failures = state.failures.saturating_add(1);
+        if state.failures < 3 {
+            return;
+        }
+        state.failures = 0;
+        state.backoff_ms = (state.backoff_ms * 2).min(300_000);
+        state.open_until_ms = crate::util::unix_now_millis() + state.backoff_ms;
     }
 
     pub fn reset(&self) {
         self.record_success();
-        self.failures.store(0, Ordering::Relaxed);
     }
 }
 
@@ -428,4 +610,28 @@ pub fn zero_v4() -> [u8; 4] {
 
 pub fn zero_v6() -> [u8; 16] {
     Ipv6Addr::UNSPECIFIED.octets()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breaker_admits_single_half_open_probe() {
+        let breaker = Breaker::new();
+        breaker.record_failure();
+        breaker.record_failure();
+        assert!(breaker.allow());
+        breaker.record_failure();
+        assert!(breaker.is_open());
+        assert!(!breaker.allow());
+
+        // Simulate deadline reached.
+        breaker.state.lock().open_until_ms = 1;
+        assert!(breaker.allow(), "first probe allowed");
+        assert!(!breaker.allow(), "concurrent second probe rejected");
+        breaker.record_success();
+        assert!(breaker.allow());
+        assert!(!breaker.is_open());
+    }
 }
