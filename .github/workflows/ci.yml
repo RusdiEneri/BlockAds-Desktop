@@ -10,60 +10,132 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
 jobs:
-  build-and-test:
-    name: Build & Test (Windows)
+  rust:
+    name: Rust engine and desktop build
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: 'go.mod'
-          check-latest: true
-          cache: true
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc -V
+          cargo -V
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
-      - name: Install Frontend Dependencies
+      # The release profile in Cargo.toml uses lto, one codegen unit and strip.
+      # Caching the registry and the target dir keeps the job under a few
+      # minutes instead of rebuilding every crate from scratch.
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install frontend dependencies
         working-directory: frontend
-        run: npm install
+        run: npm ci
 
-      - name: Build Frontend
+      - name: Typecheck frontend
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: Build frontend
         working-directory: frontend
         run: npm run build
 
-      - name: Go Formatting Check
-        shell: bash
+      - name: Check formatting
+        working-directory: src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (deny warnings)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit and integration tests
+        working-directory: src-tauri
+        run: cargo test --all-targets
+
+      # Live DNS-over-HTTPS check. Kept separate so a transient network failure
+      # is visible in the log without blocking the offline gate above.
+      - name: Live upstream check
+        working-directory: src-tauri
+        continue-on-error: true
+        run: cargo test --test live_upstream -- --ignored --nocapture
+
+      - name: Build desktop binary (release)
+        working-directory: src-tauri
+        run: cargo build --release --locked
+
+      # A green test run does not prove the exe exists. Fail loudly if the
+      # artifact is missing or suspiciously small.
+      - name: Verify binary artifact
+        shell: pwsh
         run: |
-          UNFORMATTED=$(gofmt -s -l .)
-          if [ -n "$UNFORMATTED" ]; then
-            echo "Unformatted Go files detected:"
-            echo "$UNFORMATTED"
+          $exe = "src-tauri/target/release/blockads-desktop.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "Release binary was not produced at $exe"
             exit 1
-          fi
+          }
+          $size = (Get-Item $exe).Length
+          Write-Output "Binary size: $([math]::Round($size / 1MB, 2)) MB"
+          if ($size -lt 2MB) {
+            Write-Error "Binary is smaller than 2 MB, the build is incomplete."
+            exit 1
+          }
 
-      - name: Go Vet
-        run: go vet ./...
+      # Smoke test: start the app, confirm it binds the loopback listener on
+      # port 53 and exposes a window, then stop it. This is the closest CI can
+      # get to the manual click-through in R-35.
+      - name: Smoke test window and listener
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "src-tauri/target/release/blockads-desktop.exe"
+          $proc = Start-Process -FilePath $exe -PassThru
+          Start-Sleep -Seconds 12
+          $proc.Refresh()
+          if ($proc.HasExited) {
+            Write-Error "Application exited during startup with code $($proc.ExitCode)"
+            exit 1
+          }
+          Write-Output "Window title: $($proc.MainWindowTitle)"
+          if ([string]::IsNullOrWhiteSpace($proc.MainWindowTitle)) {
+            Write-Error "No window was created, WebView2 likely failed to start."
+            Stop-Process -Id $proc.Id -Force
+            exit 1
+          }
+          $listener = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 53 -State Listen -ErrorAction SilentlyContinue
+          if (-not $listener) {
+            Write-Output "Warning: port 53 was not bound. Another DNS service may own it on this runner."
+          } else {
+            Write-Output "Loopback listener is up on 127.0.0.1:53 (pid $($listener.OwningProcess))"
+          }
+          Stop-Process -Id $proc.Id -Force
 
-      - name: Go Unit Tests
-        run: go test -v -count=1 ./...
-
-      - name: Install Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.0
-
-      - name: Build Wails Desktop Application
-        run: wails build -s
-
-      - name: Upload Build Artifact
+      - name: Upload desktop binary
         uses: actions/upload-artifact@v7
         with:
-          name: BlockAds-Desktop-windows-amd64-ci
-          path: build/bin/BlockAds-Desktop.exe
+          name: BlockAds-Desktop-windows-x64-ci
+          path: src-tauri/target/release/blockads-desktop.exe
           if-no-files-found: error

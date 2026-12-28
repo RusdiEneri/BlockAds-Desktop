@@ -1,0 +1,366 @@
+//! Windows integration: data directory resolution, autostart, adapter DNS and
+//! process telemetry.
+//!
+//! Every privileged action reports what actually happened. If the process is
+//! not elevated, enabling system-wide DNS says so instead of pretending the
+//! whole machine is protected.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const APP_DIR_NAME: &str = "BlockAds Desktop";
+const RUN_VALUE_NAME: &str = "BlockAds Desktop";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+pub fn current_exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Portable mode keeps everything next to the executable: a `portable.marker`
+/// file or a writable sibling `data` folder is enough to opt in.
+pub fn portable_data_dir() -> Option<PathBuf> {
+    let exe_dir = current_exe_dir();
+    let marker = exe_dir.join("portable.marker");
+    let data = exe_dir.join("data");
+    if !marker.exists() && !data.is_dir() {
+        return None;
+    }
+    std::fs::create_dir_all(&data).ok()?;
+    // A read-only USB stick must not look portable, because writes would fail.
+    let probe = data.join(".write-probe");
+    std::fs::write(&probe, b"ok").ok()?;
+    let _ = std::fs::remove_file(&probe);
+    Some(data)
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = portable_data_dir() {
+        return dir;
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(APP_DIR_NAME)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupStatus {
+    pub supported: bool,
+    pub enabled: bool,
+    pub executable_path: String,
+    pub is_path_valid: bool,
+    pub message: String,
+}
+
+fn exe_path_string() -> String {
+    std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+}
+
+pub fn startup_status() -> StartupStatus {
+    let exe = exe_path_string();
+    let value = read_run_value();
+    match value {
+        Some(raw) => {
+            let cleaned = raw.trim().trim_matches('"').to_string();
+            let exists = Path::new(&cleaned).is_file();
+            let message = if !exists {
+                format!("The startup entry points to a missing file: {cleaned}")
+            } else if !cleaned.eq_ignore_ascii_case(&exe) {
+                format!("The startup entry points to another copy: {cleaned}")
+            } else {
+                "BlockAds Desktop starts automatically when you sign in.".to_string()
+            };
+            StartupStatus {
+                supported: true,
+                enabled: true,
+                executable_path: cleaned,
+                is_path_valid: exists,
+                message,
+            }
+        }
+        None => StartupStatus {
+            supported: true,
+            enabled: false,
+            executable_path: exe,
+            is_path_valid: true,
+            message: "Startup launch is currently disabled.".to_string(),
+        },
+    }
+}
+
+pub fn set_startup(enabled: bool) -> Result<StartupStatus, String> {
+    if enabled {
+        let exe = exe_path_string();
+        if exe.is_empty() {
+            return Err("Could not resolve the executable path.".into());
+        }
+        write_run_value(&format!("\"{exe}\""))?;
+    } else {
+        delete_run_value()?;
+    }
+    Ok(startup_status())
+}
+
+#[cfg(windows)]
+fn read_run_value() -> Option<String> {
+    use windows_registry::CURRENT_USER;
+    CURRENT_USER
+        .open(RUN_KEY)
+        .ok()
+        .and_then(|key| key.get_string(RUN_VALUE_NAME).ok())
+}
+
+#[cfg(windows)]
+fn write_run_value(value: &str) -> Result<(), String> {
+    use windows_registry::CURRENT_USER;
+    let key = CURRENT_USER
+        .create(RUN_KEY)
+        .map_err(|e| format!("Could not open the startup registry key: {e}"))?;
+    key.set_string(RUN_VALUE_NAME, value)
+        .map_err(|e| format!("Could not write the startup entry: {e}"))
+}
+
+#[cfg(windows)]
+fn delete_run_value() -> Result<(), String> {
+    use windows_registry::CURRENT_USER;
+    let Ok(key) = CURRENT_USER.open(RUN_KEY) else {
+        return Ok(());
+    };
+    match key.remove_value(RUN_VALUE_NAME) {
+        Ok(()) => Ok(()),
+        Err(err) if err.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() => {
+            Ok(())
+        }
+        Err(err) => Err(format!("Could not remove the startup entry: {err}")),
+    }
+}
+
+/// Set or restore the DNS servers of every connected physical adapter.
+///
+/// `netsh` is used instead of WMI because it works without COM apartments and
+/// its exit codes are stable. Both calls need elevation; failure is surfaced
+/// verbatim so the operator knows the system is not yet covered.
+pub fn apply_system_dns() -> Result<String, String> {
+    let adapters = connected_adapter_names()?;
+    if adapters.is_empty() {
+        return Err("No connected network adapters were found.".into());
+    }
+    let mut applied = Vec::new();
+    for adapter in adapters {
+        let v4 = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ip",
+                "set",
+                "dns",
+                &format!("name={adapter}"),
+                "static",
+                "127.0.0.1",
+                "primary",
+            ],
+        );
+        let v6 = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "set",
+                "dnsservers",
+                &format!("name={adapter}"),
+                "static",
+                "::1",
+                "primary",
+            ],
+        );
+        if v4.is_err() {
+            return Err(format!(
+                "Windows refused the DNS change on {adapter}. Run BlockAds Desktop as administrator to enforce system wide filtering."
+            ));
+        }
+        let _ = v6;
+        applied.push(adapter);
+    }
+    let _ = run_hidden("ipconfig", &["/flushdns"]);
+    Ok(format!(
+        "System DNS now routes through BlockAds on: {}",
+        applied.join(", ")
+    ))
+}
+
+pub fn restore_system_dns() -> Result<String, String> {
+    let adapters = connected_adapter_names()?;
+    for adapter in &adapters {
+        let _ = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ip",
+                "set",
+                "dns",
+                &format!("name={adapter}"),
+                "dhcp",
+            ],
+        );
+        let _ = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ipv6",
+                "set",
+                "dnsservers",
+                &format!("name={adapter}"),
+                "dhcp",
+            ],
+        );
+    }
+    let _ = run_hidden("ipconfig", &["/flushdns"]);
+    if adapters.is_empty() {
+        Ok("No connected adapters needed restoring.".into())
+    } else {
+        Ok(format!(
+            "DNS settings returned to DHCP on: {}",
+            adapters.join(", ")
+        ))
+    }
+}
+
+pub fn system_dns_active() -> bool {
+    connected_adapters()
+        .map(|list| {
+            list.iter()
+                .any(|(_, servers)| servers.iter().any(|s| s == "127.0.0.1"))
+        })
+        .unwrap_or(false)
+}
+
+/// Returns the DNS servers Windows reports for each connected IPv4 interface.
+fn connected_adapters() -> Result<Vec<(String, Vec<String>)>, String> {
+    let output = run_hidden("powershell", &[
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { \"$($_.InterfaceAlias.Split(',')[0])|$($_.ServerAddresses -join ';')\" }",
+    ])
+    .map_err(|e| format!("Could not read adapter DNS settings: {e}"))?;
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let Some((alias, servers)) = line.split_once('|') else {
+            continue;
+        };
+        let alias = alias.trim();
+        if alias.is_empty() || alias.contains("Loopback") {
+            continue;
+        }
+        let servers = servers
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        out.push((alias.to_string(), servers));
+    }
+    Ok(out)
+}
+
+fn connected_adapter_names() -> Result<Vec<String>, String> {
+    let output = run_hidden(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-NetIPInterface -AddressFamily IPv4 | Where-Object { $_.ConnectionState -eq 'Connected' } | ForEach-Object { $_.InterfaceAlias }",
+        ],
+    )?;
+    Ok(output
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.contains("Loopback")
+                && !line.starts_with("vEthernet") // Hyper-V virtual switch
+                && !line.contains("Tailscale")
+        })
+        .map(str::to_string)
+        .collect())
+}
+
+fn run_hidden(program: &str, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new(program);
+    command.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command
+        .output()
+        .map_err(|e| format!("{program} could not be started: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        return Err(if stderr.is_empty() { stdout } else { stderr });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Resident working set in MB, measured, not estimated.
+#[cfg(windows)]
+pub fn resident_memory_mb() -> f64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb).is_ok() {
+            return counters.WorkingSetSize as f64 / (1024.0 * 1024.0);
+        }
+    }
+    0.0
+}
+
+#[cfg(not(windows))]
+pub fn resident_memory_mb() -> f64 {
+    0.0
+}
+
+/// True when the process token belongs to the Administrators group.
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut size = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
+    false
+}

@@ -1,6 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { Shield, CheckCircle2, AlertTriangle, RefreshCw, Disc } from 'lucide-react';
-import { NeoBadge } from './NeoBadge';
+import React, { useEffect, useState } from 'react';
+import { AlertTriangle, RefreshCw, ShieldCheck } from 'lucide-react';
 
 interface SplashScreenProps {
   version?: string;
@@ -10,135 +9,87 @@ interface SplashScreenProps {
   onDismiss: () => void;
 }
 
-export const SplashScreen: React.FC<SplashScreenProps> = ({
-  version = 'v0.4.0',
-  isReady,
-  error,
-  onRetry,
-  onDismiss,
-}) => {
-  const [stageIndex, setStageIndex] = useState(0);
-  const [fadingOut, setFadingOut] = useState(false);
+const STAGES = [
+  'Opening the local database',
+  'Loading the filter index',
+  'Binding the loopback listener',
+  'Applying SafeSearch rewrites',
+  'Warming the DoH client',
+];
 
-  const stages = [
-    'MOUNTING CASSETTE DATA BANK (SQLITE)...',
-    'READING MAGNETIC CACHE & DNS REWRITES...',
-    'SYNCHRONIZING FILTER SUBSCRIPTIONS...',
-    'CALIBRATING SAFESEARCH DNS RULES...',
-    'ENGAGING PORT 53 LOOPBACK HEAD...',
-  ];
+export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.0', isReady, error, onRetry, onDismiss }) => {
+  const [stage, setStage] = useState(0);
+  const [fading, setFading] = useState(false);
 
   useEffect(() => {
-    if (isReady && !error) {
-      const timer = setTimeout(() => {
-        setFadingOut(true);
-        const dismissTimer = setTimeout(onDismiss, 350);
-        return () => clearTimeout(dismissTimer);
-      }, 450);
-      return () => clearTimeout(timer);
-    }
+    if (isReady || error) return;
+    const timer = setInterval(() => setStage((current) => (current + 1) % STAGES.length), 420);
+    return () => clearInterval(timer);
+  }, [isReady, error]);
 
-    if (!isReady && !error) {
-      const interval = setInterval(() => {
-        setStageIndex((prev) => (prev < stages.length - 1 ? prev + 1 : prev));
-      }, 120);
-      return () => clearInterval(interval);
-    }
-  }, [isReady, error, onDismiss, stages.length]);
+  useEffect(() => {
+    if (!isReady || error) return;
+    const fade = setTimeout(() => setFading(true), 380);
+    const dismiss = setTimeout(onDismiss, 700);
+    return () => {
+      clearTimeout(fade);
+      clearTimeout(dismiss);
+    };
+  }, [isReady, error, onDismiss]);
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-[#14171E] p-6 transition-opacity duration-300 ${
-        fadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-[#0d1117] transition-opacity duration-300 ${
+        fading ? 'opacity-0' : 'opacity-100'
       }`}
     >
-      {/* Scanline texture */}
-      <div className="absolute inset-0 crt-scanlines opacity-40 pointer-events-none" />
-
-      <div className="w-full max-w-md bg-[#222632] border-2 border-[#3F485C] rounded-lg shadow-[0_6px_24px_rgba(0,0,0,0.6)] p-6 space-y-6 relative overflow-hidden">
-        {/* Faceplate Corner Screws */}
-        <div className="absolute top-2.5 left-2.5 w-1.5 h-1.5 rounded-full bg-[#4A5162] opacity-50" />
-        <div className="absolute top-2.5 right-2.5 w-1.5 h-1.5 rounded-full bg-[#4A5162] opacity-50" />
-        <div className="absolute bottom-2.5 left-2.5 w-1.5 h-1.5 rounded-full bg-[#4A5162] opacity-50" />
-        <div className="absolute bottom-2.5 right-2.5 w-1.5 h-1.5 rounded-full bg-[#4A5162] opacity-50" />
-
-        {/* Branding Header */}
-        <div className="flex items-center gap-3.5 border-b-2 border-[#32394A] pb-4">
-          <div className="w-12 h-12 rounded-lg bg-[#14161E] border-2 border-[#4A5369] flex items-center justify-center shadow-inner">
-            <Disc className="w-7 h-7 text-[#33FF00] animate-reel" />
-          </div>
+      <div className="w-[380px] rounded-2xl bg-[#161b22] p-6 m3-elev-2">
+        <div className="flex items-center gap-3">
+          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-[#163822]">
+            <ShieldCheck className={`h-6 w-6 ${error ? 'text-[#ff6b6b]' : 'text-[#39d353]'}`} />
+          </span>
           <div>
-            <div className="flex items-center gap-2">
-              <h1 className="font-['VT323',monospace] text-3xl font-bold tracking-wider text-[#33FF00] glow-green leading-none">
-                BLOCKADS MK-84
-              </h1>
-              <span className="text-[10px] font-mono font-bold bg-[#D2B48C] text-[#14161E] px-1.5 py-0.5 rounded">
-                BOOT
-              </span>
-            </div>
-            <p className="text-[11px] font-mono text-[#D2B48C] tracking-wide mt-1">
-              CASSETTE FUTURISM DNS TERMINAL • {version}
-            </p>
+            <p className="text-[20px] font-semibold leading-6">BlockAds</p>
+            <p className="text-[12px] leading-4 text-[#8b949e]">Desktop {version}</p>
           </div>
         </div>
 
-        {/* Error State or Initialization Progress */}
+        <div className="mt-5 h-1 w-full overflow-hidden rounded-full bg-[#21262d]">
+          <div
+            className="h-full rounded-full transition-[width] duration-300"
+            style={{
+              width: error ? '100%' : isReady ? '100%' : `${20 + stage * 16}%`,
+              backgroundColor: error ? '#ff6b6b' : '#39d353',
+            }}
+          />
+        </div>
+
+        <p
+          className="mt-3 text-[12px] leading-4"
+          role="status"
+          style={{ color: error ? '#fca5a5' : isReady ? '#86efac' : '#8b949e' }}
+        >
+          {error ? 'Engine start failed' : isReady ? 'Ready' : `${STAGES[stage]}...`}
+        </p>
+
         {error ? (
-          <div className="p-4 bg-[#2A0E0E] rounded-lg border-2 border-[#661A1A] space-y-3">
-            <div className="flex items-center gap-2 text-xs font-mono font-bold text-[#FF5252]">
-              <AlertTriangle className="w-4 h-4 shrink-0 text-[#FF5252]" />
-              <span>BOOT HEAD INITIALIZATION FAILED</span>
-            </div>
-            <p className="text-xs text-[#E8E0D0] font-mono leading-relaxed bg-[#14161E] p-2.5 rounded border border-[#4A1F1F]">
+          <div className="mt-4 flex flex-col gap-3">
+            <p className="flex items-start gap-2 rounded-xl bg-[#3f1518] p-3 text-[12px] leading-5 text-[#f0f6fc]">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#ff6b6b]" />
               {error}
             </p>
-            {onRetry && (
+            {onRetry ? (
               <button
+                type="button"
                 onClick={onRetry}
-                className="w-full py-2 bg-[#CC0000] text-white rounded font-mono text-xs font-bold uppercase hover:bg-[#E60000] transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-[#39d353] px-4 text-[13px] font-medium text-[#071a0e] hover:bg-[#4ade6b] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#39d353]"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>RETRY CASSETTE BOOT</span>
+                <RefreshCw className="h-4 w-4" />
+                Retry
               </button>
-            )}
+            ) : null}
           </div>
-        ) : (
-          <div className="space-y-4 font-mono">
-            <div className="space-y-2 bg-[#14161E] p-3 rounded-lg border border-[#2B313E] shadow-inner text-xs">
-              {stages.map((stage, idx) => {
-                const isCurrent = idx === stageIndex;
-                const isDone = isReady || idx < stageIndex;
-
-                return (
-                  <div
-                    key={stage}
-                    className={`flex items-center gap-2 transition-opacity duration-200 ${
-                      isDone
-                        ? 'text-[#33FF00] font-bold'
-                        : isCurrent
-                        ? 'text-[#E8E0D0] font-black'
-                        : 'text-[#555E72] opacity-50'
-                    }`}
-                  >
-                    {isDone ? (
-                      <span className="text-[#33FF00] font-bold text-xs">[OK]</span>
-                    ) : isCurrent ? (
-                      <span className="text-[#FFB000] font-bold text-xs animate-cursor">{'>'}</span>
-                    ) : (
-                      <span className="text-[#555E72] text-xs">[..]</span>
-                    )}
-                    <span>{stage}</span>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="pt-2 border-t border-[#2F3543] flex items-center justify-between text-[11px] text-[#A0AAB8]">
-              <span className="font-mono">ROM 84K • ZERO CGO</span>
-              <span className="font-mono text-[#33FF00] glow-green">READYING ENGINE...</span>
-            </div>
-          </div>
-        )}
+        ) : null}
       </div>
     </div>
   );

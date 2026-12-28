@@ -1,176 +1,183 @@
 @import "tailwindcss";
 
-:root {
-  --color-crt-green: #33FF00;
-  --color-warm-beige: #D2B48C;
-  --color-chassis-dark: #191B22;
-  --color-console-surface: #242833;
-  --color-screen-well: #12141A;
-  --color-bezel-border: #3F4657;
-  --color-text-primary: #E8E0D0;
-  --color-text-muted: #A0AAB8;
-  --color-phosphor-amber: #FFB000;
-  --color-tape-red-alert: #FF4D4D;
-  --color-tape-red-solid: #CC0000;
+/*
+  Palette, typography and shape tokens are lifted verbatim from
+  blockads-android (ui/theme/Color.kt, Type.kt, Theme.kt). The desktop build
+  mirrors the Android app, so the values are the brand, not a preference.
+*/
+@theme {
+  --color-bg: #0d1117;
+  --color-surface: #161b22;
+  --color-surface-variant: #21262d;
+  --color-surface-high: #30363d;
+  --color-surface-low: #13171d;
+  --color-outline: #6e7681;
+  --color-outline-variant: #30363d;
 
-  /* Legacy aliases mapped to Cassette Futurism tokens */
-  --surface-bg: #191B22;
-  --surface-card: #242833;
-  --surface-subtle: #1F242E;
-  --surface-dark: #12141A;
-  --text-primary: #E8E0D0;
-  --text-secondary: #D2B48C;
-  --text-muted: #A0AAB8;
-  --accent-primary: #33FF00;
-  --border-strong: #3F4657;
+  --color-primary: #39d353;
+  --color-primary-dim: #238636;
+  --color-on-primary: #071a0e;
+  --color-primary-container: #163822;
+  --color-on-primary-container: #86efac;
+
+  --color-secondary: #58a6ff;
+  --color-secondary-container: #172b4d;
+  --color-on-secondary-container: #93c5fd;
+
+  --color-danger: #ff6b6b;
+  --color-danger-dim: #da3633;
+  --color-error-container: #3f1518;
+  --color-on-error-container: #fca5a5;
+
+  --color-on-surface: #f0f6fc;
+  --color-on-surface-variant: #8b949e;
+  --color-on-surface-tertiary: #6e7681;
+
+  --color-amber: #ffc107;
+  --color-security: #ff9800;
+
+  --radius-card: 16px;
+  --radius-control: 12px;
+  --radius-pill: 999px;
 }
 
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--color-bg);
+    color: var(--color-on-surface);
+    font-family: "Segoe UI Variable Text", "Segoe UI", Roboto, system-ui, sans-serif;
+    font-size: 14px;
+    line-height: 20px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background: rgba(57, 211, 83, 0.28);
+    color: var(--color-on-surface);
+  }
+
+  /* Material 3 for Web exposes no pointer cursor on buttons; desktop users
+     expect one, and antislop R-39 requires it for enabled controls. */
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  a[href],
+  label[for],
+  input[type="checkbox"],
+  input[type="radio"],
+  select,
+  summary {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+  }
+}
+
+/* Material 3 elevation levels, used only where the APK uses a card or sheet. */
+.m3-elev-1 {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 1px 3px 1px rgba(0, 0, 0, 0.15);
+}
+
+.m3-elev-2 {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 2px 6px 2px rgba(0, 0, 0, 0.15);
+}
+
+/*
+  Ambient background behind the home hero. Port of HomeAmbientBackground:
+  two soft radial pools tinted by the protection state, nothing else.
+*/
+.ambient-protected {
+  background:
+    radial-gradient(58% 42% at 50% 18%, rgba(57, 211, 83, 0.16), transparent 70%),
+    radial-gradient(40% 30% at 82% 8%, rgba(57, 211, 83, 0.07), transparent 70%);
+}
+
+.ambient-idle {
+  background:
+    radial-gradient(58% 42% at 50% 18%, rgba(255, 107, 107, 0.14), transparent 70%),
+    radial-gradient(40% 30% at 82% 8%, rgba(255, 107, 107, 0.06), transparent 70%);
+}
+
+.ambient-busy {
+  background:
+    radial-gradient(58% 42% at 50% 18%, rgba(88, 166, 255, 0.14), transparent 70%),
+    radial-gradient(40% 30% at 82% 8%, rgba(88, 166, 255, 0.06), transparent 70%);
+}
+
+/* Power button breathing, mirrors animateFloat(tween(1500), Reverse). */
+@keyframes pulse-soft {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+
+.pulse-soft {
+  animation: pulse-soft 1.5s ease-in-out infinite;
+}
+
+/* Slow orbit for the feature chips around the shield. */
+@keyframes orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.orbit-slow {
+  animation: orbit 28s linear infinite;
+}
+
+.orbit-counter {
+  animation: orbit 28s linear infinite reverse;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-soft,
+  .orbit-slow,
+  .orbit-counter {
+    animation: none;
+  }
+}
+
+/* Scrollbars follow the dark surface instead of the platform default. */
 * {
-  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-surface-high) transparent;
 }
 
-html, body, #root {
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  background-color: #191B22;
-  color: #E8E0D0;
-  font-family: 'JetBrains Mono', 'VT323', Consolas, monospace;
-  -webkit-font-smoothing: antialiased;
-  user-select: none;
-}
-
-/* CRT Scanlines Overlay */
-.crt-scanlines {
-  background: linear-gradient(
-    rgba(18, 16, 16, 0) 50%, 
-    rgba(0, 0, 0, 0.25) 50%
-  ), linear-gradient(
-    90deg,
-    rgba(255, 0, 0, 0.02),
-    rgba(0, 255, 0, 0.01),
-    rgba(0, 0, 255, 0.02)
-  );
-  background-size: 100% 4px, 6px 100%;
-  pointer-events: none;
-}
-
-/* Phosphor Glow Utilities */
-.glow-green {
-  text-shadow: 0 0 6px rgba(51, 255, 0, 0.8), 0 0 14px rgba(51, 255, 0, 0.45);
-}
-
-.glow-amber {
-  text-shadow: 0 0 6px rgba(255, 176, 0, 0.8), 0 0 14px rgba(255, 176, 0, 0.45);
-}
-
-.glow-red {
-  text-shadow: 0 0 6px rgba(255, 77, 77, 0.8), 0 0 14px rgba(255, 77, 77, 0.45);
-}
-
-.box-glow-green {
-  box-shadow: 0 0 12px rgba(51, 255, 0, 0.35), inset 0 0 8px rgba(51, 255, 0, 0.15);
-}
-
-.box-glow-amber {
-  box-shadow: 0 0 12px rgba(255, 176, 0, 0.35), inset 0 0 8px rgba(255, 176, 0, 0.15);
-}
-
-.box-glow-red {
-  box-shadow: 0 0 12px rgba(255, 77, 77, 0.35), inset 0 0 8px rgba(255, 77, 77, 0.15);
-}
-
-/* Cassette Chassis and Screen Wells */
-.cassette-bezel {
-  border: 2px solid #3F4657;
-  border-radius: 8px;
-  box-shadow: inset 1px 1px 0px rgba(255, 255, 255, 0.1), inset -1px -1px 0px rgba(0, 0, 0, 0.6), 0 4px 12px rgba(0, 0, 0, 0.45);
-}
-
-.screen-well {
-  background-color: #12141A;
-  border: 2px solid #2B303C;
-  border-radius: 6px;
-  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.7);
-}
-
-/* Tape Reel Rotation Animation */
-@keyframes spin-reel {
-  0% { transform: rotate(0deg); }
-  100% { transform: rotate(360deg); }
-}
-
-.animate-reel {
-  animation: spin-reel 4s linear infinite;
-}
-
-.animate-reel-reverse {
-  animation: spin-reel 4s linear infinite reverse;
-}
-
-/* Terminal Cursor Blink */
-@keyframes blink {
-  0%, 100% { opacity: 1; }
-  50% { opacity: 0; }
-}
-
-.animate-cursor {
-  animation: blink 0.9s steps(2, start) infinite;
-}
-
-/* Neo-Utility compatibility mapping with Cassette Futurism 8px radius */
-.neo-border {
-  border: 2px solid #3F4657;
-}
-
-.neo-border-b {
-  border-bottom: 2px solid #3F4657;
-}
-
-.neo-border-r {
-  border-right: 2px solid #3F4657;
-}
-
-.neo-shadow {
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
-}
-
-.neo-shadow-md {
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
-}
-
-.neo-shadow-lg {
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
-}
-
-.neo-shadow-hover {
-  transition: transform 0.08s ease, box-shadow 0.08s ease;
-}
-
-.neo-shadow-hover:hover {
-  transform: translate(-1px, -1px);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
-}
-
-.neo-shadow-hover:active {
-  transform: translateY(1px);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
-}
-
-/* Analog Instrument Scrollbar */
 ::-webkit-scrollbar {
-  width: 9px;
-  height: 9px;
+  width: 10px;
+  height: 10px;
 }
+
 ::-webkit-scrollbar-track {
-  background: #15171E;
-  border-left: 1px solid #2E3442;
+  background: transparent;
 }
+
 ::-webkit-scrollbar-thumb {
-  background: #3F4657;
-  border-radius: 4px;
-  border: 2px solid #15171E;
+  background: var(--color-surface-high);
+  border-radius: 999px;
+  border: 2px solid var(--color-bg);
 }
+
 ::-webkit-scrollbar-thumb:hover {
-  background: #33FF00;
+  background: var(--color-outline);
 }

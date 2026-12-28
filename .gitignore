@@ -7,6 +7,10 @@ build/bin/
 release-dist/
 portable-staging/
 
+# Rust build output (Cargo.lock is committed on purpose for reproducible builds)
+src-tauri/target/
+src-tauri/gen/schemas/
+
 # Frontend dependencies and build output
 frontend/node_modules/
 frontend/dist/

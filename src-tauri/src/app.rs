@@ -1,0 +1,1340 @@
+//! Application state and the Tauri command surface.
+//!
+//! One `AppState` owns the engine handles; every command returns plain serde
+//! data so the React layer stays a thin view.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use parking_lot::{Mutex, RwLock};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::catalog::{self, CatalogItem, Preview, SafeSearchProvider};
+use crate::dns::rewrite::{Rewriter, Rule};
+use crate::dns::server::Listener;
+use crate::dns::{QueryEvent, Resolver};
+use crate::filter::Matcher;
+use crate::platform::{self, StartupStatus};
+use crate::storage::{self, CustomRule, LogEntry, Settings, Store, Subscription};
+use crate::upstream::DoHResolver;
+use crate::util;
+
+pub struct AppState {
+    core: RwLock<Core>,
+    engine: Arc<Resolver>,
+    db: Arc<Mutex<Store>>,
+    feed: Arc<Mutex<VecDeque<LiveEvent>>>,
+    log_queue: Arc<Mutex<Vec<LogEntry>>>,
+    armed: AtomicBool,
+    last_error: RwLock<Option<String>>,
+    started_at: Instant,
+    listener: Mutex<Option<Listener>>,
+    loop_running: Arc<AtomicBool>,
+    peak_qps: AtomicU64,
+    qps_snapshot: Mutex<(u64, f64)>,
+}
+
+struct Core {
+    settings: Settings,
+    custom_rules: Vec<CustomRule>,
+    subscriptions: Vec<Subscription>,
+    rewrites: Vec<Rule>,
+    safe_search: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveEvent {
+    pub id: u64,
+    pub time: String,
+    pub domain: String,
+    pub query_type: String,
+    pub status: &'static str,
+    pub latency_ms: u32,
+    pub rule: String,
+    pub client_ip: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtectionStatus {
+    pub running: bool,
+    pub armed: bool,
+    pub system_dns: bool,
+    pub state: String,
+    pub listen_addr: String,
+    pub upstream_url: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub name: String,
+    pub version: String,
+    pub engine: String,
+    pub platform: String,
+    pub data_dir: String,
+    pub portable: bool,
+    pub elevated: bool,
+    pub milestone: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryStats {
+    pub queries_per_sec: f64,
+    pub peak_queries_per_sec: u64,
+    pub cache_hit_rate: f64,
+    pub cached_entries: usize,
+    pub cache_capacity: usize,
+    pub total_answers: i64,
+    pub total_blocked: i64,
+    pub blocked_percent: f64,
+    pub upstream_latency_ms: u32,
+    pub memory_mb: f64,
+    pub uptime_seconds: i64,
+    pub breaker_open: bool,
+    pub engine_version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterList {
+    pub id: String,
+    pub name: String,
+    pub source_url: String,
+    pub enabled: bool,
+    pub format: String,
+    pub rule_count: i64,
+    pub last_updated: String,
+    pub last_attempt_at: String,
+    pub last_success_at: String,
+    pub last_status: String,
+    pub last_error: String,
+    pub description: String,
+    pub category: String,
+}
+
+impl From<&Subscription> for FilterList {
+    fn from(sub: &Subscription) -> Self {
+        Self {
+            id: sub.id.clone(),
+            name: sub.name.clone(),
+            source_url: sub.source_url.clone(),
+            enabled: sub.enabled,
+            format: sub.format.clone(),
+            rule_count: sub.rule_count,
+            last_updated: if sub.last_success_at.is_empty() {
+                sub.last_attempt_at.clone()
+            } else {
+                sub.last_success_at.clone()
+            },
+            last_attempt_at: sub.last_attempt_at.clone(),
+            last_success_at: sub.last_success_at.clone(),
+            last_status: sub.last_status.clone(),
+            last_error: sub.last_error.clone(),
+            description: sub.description.clone(),
+            category: sub.category.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogRow {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub source_url: String,
+    pub format: String,
+    pub homepage: String,
+    pub maintainer: String,
+    pub license: String,
+    pub is_subscribed: bool,
+    pub subscribed_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticCheck {
+    pub name: String,
+    pub category: String,
+    pub status: String,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeSearchRow {
+    pub id: String,
+    pub name: String,
+    pub domains: Vec<String>,
+    pub target: String,
+    pub doc_url: String,
+    pub enabled: bool,
+    pub status: String,
+    pub warning: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateResult {
+    pub subscription_id: String,
+    pub status: String,
+    pub rule_count: i64,
+    pub message: String,
+}
+
+impl AppState {
+    fn bootstrap(app: &AppHandle) -> Result<Self, String> {
+        let data_dir = platform::data_dir();
+        let store = Store::open(&data_dir)?;
+        let settings = store.settings()?;
+        let engine = Arc::new(Resolver::new(settings.cache_size.max(64) as usize));
+
+        let state = Self {
+            core: RwLock::new(Core {
+                settings,
+                custom_rules: store.rules()?,
+                subscriptions: store.subscriptions()?,
+                rewrites: store.rewrites()?,
+                safe_search: store.safe_search_enabled()?,
+            }),
+            engine: Arc::clone(&engine),
+            db: Arc::new(Mutex::new(store)),
+            feed: Arc::new(Mutex::new(VecDeque::with_capacity(200))),
+            log_queue: Arc::new(Mutex::new(Vec::new())),
+            armed: AtomicBool::new(false),
+            last_error: RwLock::new(None),
+            started_at: Instant::now(),
+            listener: Mutex::new(None),
+            loop_running: Arc::new(AtomicBool::new(true)),
+            peak_qps: AtomicU64::new(0),
+            qps_snapshot: Mutex::new((0, 0.0)),
+        };
+
+        state.install_observer(app);
+        state.rebuild_index()?;
+        state.rebuild_rewrites();
+        state.rebuild_upstream()?;
+        state.start_writer(app);
+        Ok(state)
+    }
+
+    fn install_observer(&self, app: &AppHandle) {
+        let handle = app.clone();
+        let feed = Arc::clone(&self.feed);
+        let queue = Arc::clone(&self.log_queue);
+        self.engine.set_observer(Arc::new(move |event: QueryEvent| {
+            let live = LiveEvent {
+                id: event.id,
+                time: util::clock_hms(util::unix_now()),
+                domain: event.domain.clone(),
+                query_type: event.query_type.clone(),
+                status: event.decision.as_str(),
+                latency_ms: event.latency_ms,
+                rule: if event.filter_rule.is_empty() {
+                    "-".to_string()
+                } else {
+                    event.filter_rule.clone()
+                },
+                client_ip: event.client_ip.clone(),
+            };
+            {
+                let mut feed = feed.lock();
+                feed.push_front(live.clone());
+                if feed.len() > 200 {
+                    feed.pop_back();
+                }
+            }
+            {
+                let mut queue = queue.lock();
+                if queue.len() < 4_096 {
+                    queue.push(LogEntry {
+                        id: format!("{}-{}", event.id, event.domain),
+                        timestamp: event.timestamp.clone(),
+                        domain: event.domain.clone(),
+                        client_ip: event.client_ip.clone(),
+                        query_type: event.query_type.clone(),
+                        status: event.decision.as_str().to_string(),
+                        upstream_latency_ms: event.latency_ms as i64,
+                        filter_rule: event.filter_rule.clone(),
+                        reason: event.reason.clone(),
+                    });
+                }
+            }
+            let _ = handle.emit("query:event", &live);
+        }));
+    }
+
+    /// Persist the live feed into SQLite in batches so the DNS path never
+    /// waits on disk.
+    fn start_writer(&self, app: &AppHandle) {
+        let queue = Arc::clone(&self.log_queue);
+        let db = Arc::clone(&self.db);
+        let running = Arc::clone(&self.loop_running);
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            while running.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(750));
+                let batch: Vec<LogEntry> = {
+                    let mut queue = queue.lock();
+                    if queue.is_empty() {
+                        continue;
+                    }
+                    std::mem::take(&mut *queue)
+                };
+                let outcome = db.lock().insert_log_entries(&batch);
+                if let Err(err) = outcome {
+                    let _ = handle.emit("log:write-error", err);
+                }
+            }
+        });
+    }
+
+    fn rebuild_index(&self) -> Result<(), String> {
+        let core = self.core.read();
+        let store = self.db.lock();
+        let collected = storage::collect_rules(&core.custom_rules, &core.subscriptions, &store);
+        drop(store);
+        let matcher = Matcher::from_rules(
+            collected
+                .iter()
+                .map(|(domain, action, source)| (domain.as_str(), *action, source.as_str())),
+        );
+        self.engine.set_matcher(matcher);
+        Ok(())
+    }
+
+    fn rebuild_rewrites(&self) {
+        let core = self.core.read();
+        let mut rules = core.rewrites.clone();
+        rules.extend(catalog::providers_to_rules(&core.safe_search));
+        self.engine.set_rewriter(Arc::new(Rewriter::build(&rules)));
+    }
+
+    fn rebuild_upstream(&self) -> Result<(), String> {
+        let settings = self.core.read().settings.clone();
+        match DoHResolver::new(
+            &settings.upstream_doh_url,
+            &settings.bootstrap_dns,
+            Duration::from_secs(5),
+        ) {
+            Ok(resolver) => {
+                self.engine.set_upstream(Some(resolver));
+                *self.last_error.write() = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.engine.set_upstream(None);
+                *self.last_error.write() = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    fn protection_status(&self) -> ProtectionStatus {
+        let core = self.core.read();
+        let listener = self.listener.lock();
+        let running = listener.is_some();
+        let listen_addr = listener
+            .as_ref()
+            .map(|l| format!("127.0.0.1:{}", l.port()))
+            .unwrap_or_else(|| "-".to_string());
+        drop(listener);
+        let armed = self.armed.load(Ordering::Relaxed);
+        let system_dns = core.settings.system_dns_integrated;
+        let message = if !running {
+            "The DNS listener is not running. Restart the app to rebind it.".to_string()
+        } else if !armed {
+            "The engine listens on loopback only. Windows traffic still uses its current DNS servers.".to_string()
+        } else if system_dns {
+            "System DNS is routed through BlockAds. Filtering covers every application.".to_string()
+        } else {
+            "Filtering is active on the loopback listener. Enable system wide DNS to cover all applications.".to_string()
+        };
+        ProtectionStatus {
+            running,
+            armed,
+            system_dns,
+            state: if !running {
+                "STOPPED"
+            } else if armed {
+                "RUN"
+            } else {
+                "STANDBY"
+            }
+            .to_string(),
+            listen_addr,
+            upstream_url: core.settings.upstream_doh_url.clone(),
+            message,
+        }
+    }
+
+    fn persist_settings(&self, settings: &Settings) -> Result<(), String> {
+        self.db.lock().save_settings(settings)
+    }
+
+    fn ensure_listener(&self) -> Result<(), String> {
+        let mut slot = self.listener.lock();
+        if slot.is_some() {
+            return Ok(());
+        }
+        // 53 is the only port Windows will accept for adapter DNS, so try it
+        // first. Falling back to an ephemeral port keeps the engine usable for
+        // loopback testing, but system wide coverage then reports honestly that
+        // it is unavailable.
+        let attempt = Listener::bind(Arc::clone(&self.engine), false, 53)
+            .or_else(|_| Listener::bind(Arc::clone(&self.engine), false, 0));
+        match attempt {
+            Ok(listener) => {
+                *slot = Some(listener);
+                Ok(())
+            }
+            Err(err) => Err(format!("Could not start the DNS listener: {err}")),
+        }
+    }
+
+    fn listener_is_standard(&self) -> bool {
+        self.listener
+            .lock()
+            .as_ref()
+            .map(|l| l.port() == 53)
+            .unwrap_or(false)
+    }
+}
+
+fn catalog_rows(state: &AppState) -> Vec<CatalogRow> {
+    let subs = state.core.read().subscriptions.clone();
+    catalog::CATALOG
+        .iter()
+        .map(|item: &CatalogItem| {
+            let existing = subs.iter().find(|s| {
+                catalog::normalize_url(&s.source_url) == catalog::normalize_url(item.source_url)
+            });
+            CatalogRow {
+                id: item.id.to_string(),
+                name: item.name.to_string(),
+                description: item.description.to_string(),
+                category: item.category.to_string(),
+                source_url: item.source_url.to_string(),
+                format: item.format.to_string(),
+                homepage: item.homepage.to_string(),
+                maintainer: item.maintainer.to_string(),
+                license: item.license.to_string(),
+                is_subscribed: existing.is_some(),
+                subscribed_id: existing.map(|s| s.id.clone()).unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+fn safe_search_rows(state: &AppState) -> Vec<SafeSearchRow> {
+    let enabled = state.core.read().safe_search.clone();
+    catalog::SAFESEARCH_PROVIDERS
+        .iter()
+        .map(|p: &SafeSearchProvider| {
+            let on = enabled.iter().any(|id| id == p.id);
+            SafeSearchRow {
+                id: p.id.to_string(),
+                name: p.name.to_string(),
+                domains: p.domains.iter().map(|d| d.to_string()).collect(),
+                target: p.target.to_string(),
+                doc_url: p.doc_url.to_string(),
+                enabled: on,
+                status: if !p.supported {
+                    "UNSUPPORTED"
+                } else if on {
+                    "ACTIVE"
+                } else {
+                    "DISABLED"
+                }
+                .to_string(),
+                warning: p.warning.to_string(),
+            }
+        })
+        .collect()
+}
+
+fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, String> {
+    let subscription = state
+        .core
+        .read()
+        .subscriptions
+        .iter()
+        .find(|s| s.id == id)
+        .cloned()
+        .ok_or_else(|| "Filter list not found.".to_string())?;
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut request = client.get(&subscription.source_url);
+    if !subscription.etag.is_empty() {
+        request = request.header("If-None-Match", &subscription.etag);
+    }
+    if !subscription.last_modified.is_empty() {
+        request = request.header("If-Modified-Since", &subscription.last_modified);
+    }
+    let response = match request.send() {
+        Ok(response) => response,
+        Err(err) => {
+            let message = format!("Download failed: {err}");
+            let _ = state.db.lock().update_subscription_state(
+                id,
+                storage::SubscriptionPatch {
+                    status: Some("error"),
+                    error: Some(&message),
+                    ..Default::default()
+                },
+            );
+            return Err(message);
+        }
+    };
+
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        state.db.lock().update_subscription_state(
+            id,
+            storage::SubscriptionPatch {
+                status: Some("ok"),
+                ..Default::default()
+            },
+        )?;
+        return Ok(UpdateResult {
+            subscription_id: id.to_string(),
+            status: "unchanged".into(),
+            rule_count: subscription.rule_count,
+            message: "The server reported no changes.".into(),
+        });
+    }
+    if !response.status().is_success() {
+        let message = format!("The server answered HTTP {}.", response.status().as_u16());
+        state.db.lock().update_subscription_state(
+            id,
+            storage::SubscriptionPatch {
+                status: Some("error"),
+                error: Some(&message),
+                ..Default::default()
+            },
+        )?;
+        return Err(message);
+    }
+    let etag = response
+        .headers()
+        .get("ETag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let last_modified = response
+        .headers()
+        .get("Last-Modified")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = response.text().map_err(|e| e.to_string())?;
+    let lowered = body.trim_start().to_ascii_lowercase();
+    if lowered.starts_with("<!doctype html") || lowered.starts_with("<html") {
+        let message = "The source returned an HTML page, not a filter list.".to_string();
+        state.db.lock().update_subscription_state(
+            id,
+            storage::SubscriptionPatch {
+                status: Some("error"),
+                error: Some(&message),
+                ..Default::default()
+            },
+        )?;
+        return Err(message);
+    }
+    let parsed = crate::filter::parse_filter_list(
+        std::io::Cursor::new(&body),
+        crate::filter::Format::parse(&subscription.format),
+    );
+    if parsed.rules.is_empty() {
+        let message = "The downloaded list contained no usable domains.".to_string();
+        state.db.lock().update_subscription_state(
+            id,
+            storage::SubscriptionPatch {
+                status: Some("error"),
+                error: Some(&message),
+                ..Default::default()
+            },
+        )?;
+        return Err(message);
+    }
+    let checksum = crate::upstream::sha256_hex(body.as_bytes());
+    let rule_count = parsed.rules.len() as i64;
+    {
+        let db = state.db.lock();
+        db.save_snapshot(id, &checksum, &body, rule_count)?;
+        db.update_subscription_state(
+            id,
+            storage::SubscriptionPatch {
+                status: Some("ok"),
+                error: Some(""),
+                etag: Some(&etag),
+                last_modified: Some(&last_modified),
+                checksum: Some(&checksum),
+                rule_count: Some(rule_count),
+                ..Default::default()
+            },
+        )?;
+    }
+    {
+        let mut core = state.core.write();
+        for sub in core.subscriptions.iter_mut() {
+            if sub.id == id {
+                sub.last_status = "ok".into();
+                sub.last_error.clear();
+                sub.etag = etag.clone();
+                sub.last_modified = last_modified.clone();
+                sub.content_checksum = checksum.clone();
+                sub.rule_count = rule_count;
+                sub.last_success_at = util::now_rfc3339();
+                sub.last_attempt_at = util::now_rfc3339();
+            }
+        }
+    }
+    state.rebuild_index()?;
+    Ok(UpdateResult {
+        subscription_id: id.to_string(),
+        status: "updated".into(),
+        rule_count,
+        message: format!("{rule_count} domains indexed."),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
+    let db = state.db.lock();
+    AppInfo {
+        name: "BlockAds Desktop".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        engine: "Rust DNS core".into(),
+        platform: format!("windows/{}", std::env::consts::ARCH),
+        data_dir: db.path().display().to_string(),
+        portable: db.is_portable(),
+        elevated: platform::is_elevated(),
+        milestone: "Rust rewrite: local engine, system DNS and tray".into(),
+    }
+}
+
+#[tauri::command]
+pub fn get_protection_status(state: State<'_, AppState>) -> ProtectionStatus {
+    state.protection_status()
+}
+
+#[tauri::command]
+pub fn set_protection(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<ProtectionStatus, String> {
+    state.ensure_listener()?;
+
+    if enabled && !state.listener_is_standard() {
+        // Windows adapter DNS can only point at port 53. Claiming system
+        // coverage while listening elsewhere would be a false promise.
+        state.armed.store(true, Ordering::Relaxed);
+        state.engine.set_filtering_enabled(true);
+        let mut status = state.protection_status();
+        status.message = "Port 53 is busy, so the engine is filtering on a loopback port only. Free port 53 (another DNS service is running) and reconnect to cover Windows traffic.".to_string();
+        return Ok(status);
+    }
+
+    state.armed.store(enabled, Ordering::Relaxed);
+    state.engine.set_filtering_enabled(enabled);
+
+    let outcome = if enabled {
+        platform::apply_system_dns()
+    } else {
+        platform::restore_system_dns()
+    };
+    let mut settings = state.core.read().settings.clone();
+    settings.system_dns_integrated = enabled && outcome.is_ok();
+    state.persist_settings(&settings)?;
+    state.core.write().settings = settings;
+
+    if let Err(message) = outcome {
+        *state.last_error.write() = Some(message.clone());
+        let mut status = state.protection_status();
+        status.message = format!("{} {}", status.message, message);
+        return Ok(status);
+    }
+    Ok(state.protection_status())
+}
+
+#[tauri::command]
+pub fn get_telemetry(state: State<'_, AppState>) -> TelemetryStats {
+    let counters = state.engine.counters();
+    let total = counters.total.load(Ordering::Relaxed) as i64;
+    let blocked = counters.blocked.load(Ordering::Relaxed) as i64;
+    let hits = counters.cache_hits.load(Ordering::Relaxed);
+    let misses = counters.cache_misses.load(Ordering::Relaxed);
+    let stats = state.engine.cache_stats();
+    let uptime = state.started_at.elapsed().as_secs().max(1) as i64;
+
+    // Rate over the window since the previous sample, floored at 0.4s so a
+    // double click does not produce a spike.
+    let qps = {
+        let elapsed = state.started_at.elapsed().as_secs_f64();
+        let mut snapshot = state.qps_snapshot.lock();
+        let (previous_total, previous_at) = *snapshot;
+        let window = (elapsed - previous_at).max(0.4);
+        let rate = ((total as f64 - previous_total as f64) / window).max(0.0);
+        *snapshot = (total as u64, elapsed);
+        rate
+    };
+    let peak = state.peak_qps.load(Ordering::Relaxed);
+    if qps as u64 > peak {
+        state.peak_qps.store(qps as u64, Ordering::Relaxed);
+    }
+    let upstream_latency = state.engine.upstream_latency_ms().unwrap_or(0);
+
+    TelemetryStats {
+        queries_per_sec: (qps * 10.0).round() / 10.0,
+        peak_queries_per_sec: peak.max(qps as u64),
+        cache_hit_rate: if hits + misses > 0 {
+            (hits as f64 * 100.0 / (hits + misses) as f64 * 10.0).round() / 10.0
+        } else {
+            0.0
+        },
+        cached_entries: stats.size,
+        cache_capacity: stats.capacity,
+        total_answers: total,
+        total_blocked: blocked,
+        blocked_percent: if total > 0 {
+            (blocked as f64 * 100.0 / total as f64 * 100.0).round() / 100.0
+        } else {
+            0.0
+        },
+        upstream_latency_ms: upstream_latency,
+        memory_mb: (platform::resident_memory_mb() * 10.0).round() / 10.0,
+        uptime_seconds: uptime,
+        breaker_open: state.engine.breaker_open(),
+        engine_version: format!("rust-core {}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+#[tauri::command]
+pub fn get_live_feed(state: State<'_, AppState>) -> Vec<LiveEvent> {
+    state.feed.lock().iter().cloned().collect()
+}
+
+#[tauri::command]
+pub fn get_query_log(
+    state: State<'_, AppState>,
+    domain: String,
+    status: String,
+    limit: i64,
+    offset: i64,
+) -> Result<serde_json::Value, String> {
+    let db = state.db.lock();
+    let (entries, total) = db.query_log(&domain, &status, limit.clamp(1, 500), offset.max(0))?;
+    Ok(serde_json::json!({ "entries": entries, "total": total }))
+}
+
+#[tauri::command]
+pub fn clear_query_log(state: State<'_, AppState>) -> Result<(), String> {
+    state.db.lock().clear_query_log()
+}
+
+#[tauri::command]
+pub fn get_history(
+    state: State<'_, AppState>,
+    hours: i64,
+) -> Result<Vec<storage::HistoryBucket>, String> {
+    state.db.lock().history(hours)
+}
+
+#[tauri::command]
+pub fn simulate_query(
+    state: State<'_, AppState>,
+    domain: String,
+    query_type: String,
+) -> Result<serde_json::Value, String> {
+    let domain = util::validate_domain(&domain)?;
+    let qtype = match query_type.to_ascii_uppercase().as_str() {
+        "AAAA" => crate::dns::proto::qtype::AAAA,
+        "HTTPS" => crate::dns::proto::qtype::HTTPS,
+        "CNAME" => crate::dns::proto::qtype::CNAME,
+        _ => crate::dns::proto::qtype::A,
+    };
+    let mut query = Vec::new();
+    let id = (util::unix_now_millis() & 0xFFFF) as u16;
+    query.extend_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&0x0100u16.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    query.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+    query.extend_from_slice(&crate::dns::proto::encode_name(&domain));
+    query.extend_from_slice(&qtype.to_be_bytes());
+    query.extend_from_slice(&1u16.to_be_bytes());
+    let reply = state.engine.handle(&query, "127.0.0.1 (probe)", "UDP");
+    let rcode = reply.first().map(|_| reply[3] & 0x0F).unwrap_or(3);
+    Ok(serde_json::json!({
+        "domain": domain,
+        "verdict": state.engine.explain(&domain),
+        "rcode": rcode,
+        "answerBytes": reply.len(),
+    }))
+}
+
+#[tauri::command]
+pub fn get_filter_lists(state: State<'_, AppState>) -> Vec<FilterList> {
+    state
+        .core
+        .read()
+        .subscriptions
+        .iter()
+        .map(FilterList::from)
+        .collect()
+}
+
+#[tauri::command]
+pub fn get_catalog(state: State<'_, AppState>) -> Vec<CatalogRow> {
+    catalog_rows(&state)
+}
+
+#[tauri::command]
+pub fn toggle_filter_list(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<Vec<FilterList>, String> {
+    state.db.lock().update_subscription_state(
+        &id,
+        storage::SubscriptionPatch {
+            enabled: Some(enabled),
+            ..Default::default()
+        },
+    )?;
+    {
+        let mut core = state.core.write();
+        for sub in core.subscriptions.iter_mut() {
+            if sub.id == id {
+                sub.enabled = enabled;
+            }
+        }
+    }
+    state.rebuild_index()?;
+    Ok(get_filter_lists(state))
+}
+
+#[tauri::command]
+pub fn delete_filter_list(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<FilterList>, String> {
+    state.db.lock().delete_subscription(&id)?;
+    state.core.write().subscriptions.retain(|s| s.id != id);
+    state.rebuild_index()?;
+    Ok(get_filter_lists(state))
+}
+
+#[tauri::command]
+pub fn refresh_filter(state: State<'_, AppState>, id: String) -> Result<UpdateResult, String> {
+    download_subscription(&state, &id)
+}
+
+#[tauri::command]
+pub fn refresh_all_filters(state: State<'_, AppState>) -> Result<Vec<UpdateResult>, String> {
+    let ids: Vec<String> = state
+        .core
+        .read()
+        .subscriptions
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.id.clone())
+        .collect();
+    let mut results = Vec::new();
+    for id in ids {
+        match download_subscription(&state, &id) {
+            Ok(result) => results.push(result),
+            Err(err) => results.push(UpdateResult {
+                subscription_id: id,
+                status: "error".into(),
+                rule_count: 0,
+                message: err,
+            }),
+        }
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+pub fn add_filter_subscription(
+    state: State<'_, AppState>,
+    name: String,
+    source_url: String,
+    format: String,
+    category: String,
+    description: String,
+) -> Result<FilterList, String> {
+    let normalized = catalog::normalize_url(&source_url);
+    let parsed = url::Url::parse(&normalized).map_err(|e| format!("Invalid URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Filter lists must be fetched over https.".into());
+    }
+    if state
+        .core
+        .read()
+        .subscriptions
+        .iter()
+        .any(|s| catalog::normalize_url(&s.source_url) == normalized)
+    {
+        return Err("That list is already subscribed.".into());
+    }
+    let clean_name = if name.trim().is_empty() {
+        parsed.host_str().unwrap_or("Custom filter").to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let subscription = Subscription {
+        id: format!("sub-{}", util::unix_now_millis()),
+        name: clean_name,
+        source_url: normalized,
+        enabled: true,
+        format: if format.trim().is_empty() {
+            "hosts".into()
+        } else {
+            format
+        },
+        etag: String::new(),
+        last_modified: String::new(),
+        last_attempt_at: util::now_rfc3339(),
+        last_success_at: String::new(),
+        last_status: "pending".into(),
+        last_error: String::new(),
+        content_checksum: String::new(),
+        rule_count: 0,
+        description,
+        category: if category.trim().is_empty() {
+            "Custom".into()
+        } else {
+            category
+        },
+    };
+    state.db.lock().insert_subscription(&subscription)?;
+    state.core.write().subscriptions.push(subscription.clone());
+    Ok(FilterList::from(&subscription))
+}
+
+#[tauri::command]
+pub fn preview_filter_url(state: State<'_, AppState>, url: String) -> Result<Preview, String> {
+    let normalized = catalog::normalize_url(&url);
+    let parsed = url::Url::parse(&normalized).map_err(|e| format!("Invalid URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Only https filter URLs are accepted.".into());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let body = client
+        .get(&normalized)
+        .send()
+        .map_err(|e| format!("Download failed: {e}"))?
+        .text()
+        .map_err(|e| e.to_string())?;
+    let mut preview = catalog::extract_preview(&normalized, &body);
+    if let Some(existing) = state
+        .core
+        .read()
+        .subscriptions
+        .iter()
+        .find(|s| catalog::normalize_url(&s.source_url) == normalized)
+    {
+        preview.is_already_subscribed = true;
+        preview.existing_subscription = existing.name.clone();
+    }
+    Ok(preview)
+}
+
+#[tauri::command]
+pub fn get_custom_rules(state: State<'_, AppState>) -> Vec<CustomRule> {
+    state.core.read().custom_rules.clone()
+}
+
+#[tauri::command]
+pub fn add_custom_rule(
+    state: State<'_, AppState>,
+    domain: String,
+    action: String,
+    notes: String,
+) -> Result<CustomRule, String> {
+    let rule = state.db.lock().insert_rule(&domain, &action, &notes)?;
+    state.core.write().custom_rules.insert(0, rule.clone());
+    state.rebuild_index()?;
+    Ok(rule)
+}
+
+#[tauri::command]
+pub fn update_custom_rule(
+    state: State<'_, AppState>,
+    id: String,
+    action: String,
+    notes: String,
+    enabled: bool,
+) -> Result<(), String> {
+    state.db.lock().update_rule(&id, &action, &notes, enabled)?;
+    {
+        let mut core = state.core.write();
+        if let Some(rule) = core.custom_rules.iter_mut().find(|r| r.id == id) {
+            rule.action = action.to_ascii_uppercase();
+            rule.notes = notes;
+            rule.enabled = enabled;
+        }
+    }
+    state.rebuild_index()
+}
+
+#[tauri::command]
+pub fn toggle_custom_rule(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    state.db.lock().set_rule_enabled(&id, enabled)?;
+    {
+        let mut core = state.core.write();
+        if let Some(rule) = core.custom_rules.iter_mut().find(|r| r.id == id) {
+            rule.enabled = enabled;
+        }
+    }
+    state.rebuild_index()
+}
+
+#[tauri::command]
+pub fn delete_custom_rule(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.lock().delete_rule(&id)?;
+    state.core.write().custom_rules.retain(|r| r.id != id);
+    state.rebuild_index()
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Settings {
+    state.core.read().settings.clone()
+}
+
+#[tauri::command]
+pub fn update_upstream(
+    state: State<'_, AppState>,
+    url: String,
+    bootstrap: String,
+) -> Result<Settings, String> {
+    let validated = util::validate_doh_url(&url)?;
+    let mut settings = state.core.read().settings.clone();
+    settings.upstream_doh_url = validated;
+    if !bootstrap.trim().is_empty() {
+        settings.bootstrap_dns = bootstrap.trim().to_string();
+    }
+    state.persist_settings(&settings)?;
+    state.core.write().settings = settings.clone();
+    state.rebuild_upstream()?;
+    state.engine.flush();
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn get_rewrites(state: State<'_, AppState>) -> Vec<Rule> {
+    state.core.read().rewrites.clone()
+}
+
+#[tauri::command]
+pub fn save_rewrite(state: State<'_, AppState>, rule: Rule) -> Result<Vec<Rule>, String> {
+    state.db.lock().save_rewrite(&rule)?;
+    {
+        let mut core = state.core.write();
+        let canonical = util::canonical_domain(&rule.domain);
+        core.rewrites.retain(|r| {
+            !(util::canonical_domain(&r.domain) == canonical
+                && r.record_type.eq_ignore_ascii_case(&rule.record_type))
+        });
+        core.rewrites.push(Rule {
+            domain: canonical,
+            ..rule
+        });
+        core.rewrites.sort_by(|a, b| a.domain.cmp(&b.domain));
+    }
+    state.rebuild_rewrites();
+    state.engine.flush();
+    Ok(state.core.read().rewrites.clone())
+}
+
+#[tauri::command]
+pub fn delete_rewrite(
+    state: State<'_, AppState>,
+    domain: String,
+    record_type: String,
+) -> Result<Vec<Rule>, String> {
+    state.db.lock().delete_rewrite(&domain, &record_type)?;
+    let canonical = util::canonical_domain(&domain);
+    state.core.write().rewrites.retain(|r| {
+        !(util::canonical_domain(&r.domain) == canonical
+            && r.record_type.eq_ignore_ascii_case(&record_type))
+    });
+    state.rebuild_rewrites();
+    state.engine.flush();
+    Ok(state.core.read().rewrites.clone())
+}
+
+#[tauri::command]
+pub fn get_safe_search(state: State<'_, AppState>) -> Vec<SafeSearchRow> {
+    safe_search_rows(&state)
+}
+
+#[tauri::command]
+pub fn toggle_safe_search(
+    state: State<'_, AppState>,
+    provider_id: String,
+    enabled: bool,
+) -> Result<Vec<SafeSearchRow>, String> {
+    let provider = catalog::SAFESEARCH_PROVIDERS
+        .iter()
+        .find(|p| p.id == provider_id)
+        .ok_or_else(|| "Unknown SafeSearch provider.".to_string())?;
+    if enabled && !provider.supported {
+        return Err(provider.warning.to_string());
+    }
+    state.db.lock().set_safe_search(&provider_id, enabled)?;
+    {
+        let mut core = state.core.write();
+        if enabled {
+            if !core.safe_search.iter().any(|id| id == &provider_id) {
+                core.safe_search.push(provider_id);
+            }
+        } else {
+            core.safe_search.retain(|id| id != &provider_id);
+        }
+    }
+    state.rebuild_rewrites();
+    state.engine.flush();
+    Ok(safe_search_rows(&state))
+}
+
+#[tauri::command]
+pub fn get_startup_status() -> StartupStatus {
+    platform::startup_status()
+}
+
+#[tauri::command]
+pub fn set_start_with_windows(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<StartupStatus, String> {
+    let status = platform::set_startup(enabled)?;
+    let mut settings = state.core.read().settings.clone();
+    settings.auto_start = enabled;
+    state.persist_settings(&settings)?;
+    state.core.write().settings = settings;
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn run_diagnostics(state: State<'_, AppState>) -> Vec<DiagnosticCheck> {
+    let mut checks = Vec::new();
+    let port = state.listener.lock().as_ref().map(|l| l.port());
+    checks.push(DiagnosticCheck {
+        name: "Loopback listener".into(),
+        category: "Engine".into(),
+        status: if port.is_some() { "PASS" } else { "FAIL" }.into(),
+        details: match port {
+            Some(port) => format!("UDP and TCP are serving on 127.0.0.1:{port}."),
+            None => "No listener is bound. Restart the app to rebind it.".into(),
+        },
+    });
+
+    let matcher = state.engine.matcher();
+    checks.push(DiagnosticCheck {
+        name: "Filter index".into(),
+        category: "Engine".into(),
+        status: if matcher.rule_count() > 0 {
+            "PASS"
+        } else {
+            "WARN"
+        }
+        .into(),
+        details: format!(
+            "{} rules loaded from custom rules and enabled subscriptions.",
+            matcher.rule_count()
+        ),
+    });
+
+    checks.push(DiagnosticCheck {
+        name: "Upstream DoH".into(),
+        category: "Encrypted DNS".into(),
+        status: if state.engine.has_upstream() {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+        .into(),
+        details: match state.last_error.read().clone() {
+            Some(err) => err,
+            None => format!(
+                "Client ready for {} (latency measured per query).",
+                state.core.read().settings.upstream_doh_url
+            ),
+        },
+    });
+
+    checks.push(DiagnosticCheck {
+        name: "System wide DNS".into(),
+        category: "Windows".into(),
+        status: if state.armed.load(Ordering::Relaxed) {
+            "PASS"
+        } else {
+            "INFO"
+        }
+        .into(),
+        details: if platform::is_elevated() {
+            "Running elevated: adapter DNS changes are permitted.".into()
+        } else {
+            "Not elevated: Windows will refuse adapter DNS changes until the app runs as administrator."
+                .to_string()
+        },
+    });
+
+    let stats = state.engine.cache_stats();
+    checks.push(DiagnosticCheck {
+        name: "Query cache".into(),
+        category: "Engine".into(),
+        status: "INFO".into(),
+        details: format!(
+            "{} of {} slots in use, {} hits and {} misses since start.",
+            stats.size, stats.capacity, stats.hits, stats.misses
+        ),
+    });
+    checks
+}
+
+/// Tray, windows and state wiring. `main.rs` stays a three line entry point.
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let state = AppState::bootstrap(&handle)?;
+            state.ensure_listener()?;
+            app.manage(state);
+            build_tray(&handle)?;
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                // Closing the window keeps the engine alive in the tray.
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_info,
+            get_protection_status,
+            set_protection,
+            get_telemetry,
+            get_live_feed,
+            get_query_log,
+            clear_query_log,
+            get_history,
+            simulate_query,
+            get_filter_lists,
+            get_catalog,
+            toggle_filter_list,
+            delete_filter_list,
+            refresh_filter,
+            refresh_all_filters,
+            add_filter_subscription,
+            preview_filter_url,
+            get_custom_rules,
+            add_custom_rule,
+            update_custom_rule,
+            toggle_custom_rule,
+            delete_custom_rule,
+            get_settings,
+            update_upstream,
+            get_rewrites,
+            save_rewrite,
+            delete_rewrite,
+            get_safe_search,
+            toggle_safe_search,
+            get_startup_status,
+            set_start_with_windows,
+            run_diagnostics,
+        ])
+        .run(tauri::generate_context!())
+        .expect("BlockAds Desktop failed to start");
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::TrayIconBuilder;
+
+    let open = MenuItem::with_id(app, "open", "Open BlockAds Desktop", true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", "Pause protection", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit and restore DNS", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &pause, &quit])?;
+
+    let mut builder = TrayIconBuilder::with_id("main")
+        .tooltip("BlockAds Desktop")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+            "pause" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.engine.set_filtering_enabled(false);
+                    state.armed.store(false, Ordering::Relaxed);
+                    let _ = platform::restore_system_dns();
+                    let _ = app.emit("protection:changed", state.protection_status());
+                }
+            }
+            "quit" => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let _ = platform::restore_system_dns();
+                    state.loop_running.store(false, Ordering::Relaxed);
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let tauri::tray::TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}

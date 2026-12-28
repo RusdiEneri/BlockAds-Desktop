@@ -1,18 +1,15 @@
-import React from 'react'
-import {createRoot} from 'react-dom/client'
-import './style.css'
-import App from './App'
-import { setupBrowserMockIfNeeded } from './lib/browserMock'
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import './style.css';
+import App from './App';
 
-// Provide safe fallback mock when running in standalone browser dev/preview modes
-setupBrowserMockIfNeeded()
+const container = document.getElementById('root');
+if (!container) {
+  throw new Error('Root element is missing from index.html');
+}
 
-const container = document.getElementById('root')
-
-const root = createRoot(container!)
-
-root.render(
-    <React.StrictMode>
-        <App/>
-    </React.StrictMode>
-)
+createRoot(container).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);

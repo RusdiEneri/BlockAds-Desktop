@@ -1,5 +1,7 @@
 import React from 'react';
 
+type CardVariant = 'elevated' | 'filled' | 'outlined' | 'tonal';
+
 interface NeoCardProps {
   children: React.ReactNode;
   title?: string;
@@ -8,7 +10,20 @@ interface NeoCardProps {
   headerAction?: React.ReactNode;
   className?: string;
   noPadding?: boolean;
+  variant?: CardVariant;
 }
+
+/*
+  Material 3 card, radius 16dp, matching the shape used across the Android app
+  (TopBlockedSection, DnsProviderCard, HomeBlockRateCard all use
+  RoundedCornerShape(16.dp)).
+*/
+const VARIANTS: Record<CardVariant, string> = {
+  elevated: 'bg-[#161b22] m3-elev-1',
+  filled: 'bg-[#21262d]',
+  outlined: 'bg-[#161b22] border border-[#30363d]',
+  tonal: 'bg-[#163822]',
+};
 
 export const NeoCard: React.FC<NeoCardProps> = ({
   children,
@@ -18,39 +33,29 @@ export const NeoCard: React.FC<NeoCardProps> = ({
   headerAction,
   className = '',
   noPadding = false,
+  variant = 'elevated',
 }) => {
   const hasHeader = Boolean(title || badge || headerAction);
 
   return (
-    <div
-      className={`bg-[#242833] border-2 border-[#3F4657] rounded-lg shadow-[0_4px_16px_rgba(0,0,0,0.45)] overflow-hidden ${className}`}
-    >
-      {hasHeader && (
-        <div className="flex items-center justify-between px-4 py-2.5 border-b-2 border-[#323846] bg-[#1B1E27] relative">
-          {/* Subtle cockpit screw accents on faceplate */}
-          <div className="absolute top-2 left-2 w-1.5 h-1.5 rounded-full bg-[#4A5162] opacity-60" />
-          <div className="absolute top-2 right-2 w-1.5 h-1.5 rounded-full bg-[#4A5162] opacity-60" />
-
-          <div className="pl-3">
+    <section className={`overflow-hidden rounded-2xl ${VARIANTS[variant]} ${className}`}>
+      {hasHeader ? (
+        <header className="flex items-start justify-between gap-3 px-4 pt-4">
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
-              {title && (
-                <h3 className="font-bold uppercase tracking-wider text-[#E8E0D0] font-['VT323',monospace] text-base">
-                  <span className="text-[#33FF00] mr-1.5 font-mono text-xs">{'>'}</span>
-                  {title}
-                </h3>
-              )}
+              {title ? (
+                <h2 className="truncate text-[15px] font-semibold leading-6 text-[#f0f6fc]">{title}</h2>
+              ) : null}
               {badge}
             </div>
-            {subtitle && (
-              <p className="text-[11px] text-[#A0AAB8] font-mono mt-0.5">
-                {subtitle}
-              </p>
-            )}
+            {subtitle ? (
+              <p className="mt-0.5 text-[12px] leading-4 text-[#8b949e]">{subtitle}</p>
+            ) : null}
           </div>
-          {headerAction && <div className="pr-3">{headerAction}</div>}
-        </div>
-      )}
-      <div className={noPadding ? '' : 'p-4'}>{children}</div>
-    </div>
+          {headerAction ? <div className="shrink-0">{headerAction}</div> : null}
+        </header>
+      ) : null}
+      <div className={noPadding ? 'pb-2' : 'px-4 pb-4 pt-3'}>{children}</div>
+    </section>
   );
 };

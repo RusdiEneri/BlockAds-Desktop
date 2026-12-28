@@ -1,438 +1,281 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { Sidebar, NavTab } from './components/Sidebar';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { Sidebar, type NavTab } from './components/Sidebar';
+import { SplashScreen } from './components/SplashScreen';
+import { NeoBadge } from './components/NeoBadge';
 import { DashboardView } from './features/dashboard/DashboardView';
 import { QueryLogView } from './features/querylog/QueryLogView';
 import { FilterListsView } from './features/filters/FilterListsView';
 import { CustomRulesView } from './features/rules/CustomRulesView';
 import { SettingsView } from './features/settings/SettingsView';
 import { DiagnosticsView } from './features/diagnostics/DiagnosticsView';
-import { SplashScreen } from './components/SplashScreen';
-import { NeoBadge } from './components/NeoBadge';
-import { RefreshCw, AlertTriangle } from 'lucide-react';
+import { ipc, errorMessage } from './lib/ipc';
+import type {
+  AppInfo,
+  AppSettings,
+  CatalogRow,
+  CustomRule,
+  DiagnosticCheck,
+  FilterList,
+  LiveEvent,
+  ProtectionStatus,
+  RewriteRule,
+  SafeSearchRow,
+  StartupStatus,
+  TelemetryStats,
+} from './lib/types';
 
-import { ipc } from './lib/ipc';
-import { models } from '../wailsjs/go/models';
+const TAB_TITLE: Record<NavTab, string> = {
+  dashboard: 'Home',
+  querylog: 'Query log',
+  filters: 'Filter lists',
+  rules: 'Domain rules',
+  settings: 'Settings',
+  diagnostics: 'Diagnostics',
+};
 
 export function App() {
-  const [currentTab, setCurrentTab] = useState<NavTab>('dashboard');
-  const [isLoading, setIsLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [tab, setTab] = useState<NavTab>('dashboard');
   const [showSplash, setShowSplash] = useState(true);
+  const [booting, setBooting] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
 
-  // Application Data States
-  const [appInfo, setAppInfo] = useState<models.AppInfo | null>(null);
-  const [protectionStatus, setProtectionStatus] = useState<models.ProtectionStatus | null>(null);
-  const [queryLogs, setQueryLogs] = useState<models.QueryLogEntry[]>([]);
-  const [filterLists, setFilterLists] = useState<models.FilterList[]>([]);
-  const [catalog, setCatalog] = useState<models.CatalogFilterItem[]>([]);
-  const [customRules, setCustomRules] = useState<models.CustomRule[]>([]);
-  const [settings, setSettings] = useState<models.AppSettings | null>(null);
-  const [diagnostics, setDiagnostics] = useState<models.DiagnosticCheck[]>([]);
-  const [safeSearchSettings, setSafeSearchSettings] = useState<models.SafeSearchProviderSetting[]>([]);
-  const [startupStatus, setStartupStatus] = useState<models.StartupStatus | null>(null);
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+  const [status, setStatus] = useState<ProtectionStatus | null>(null);
+  const [telemetry, setTelemetry] = useState<TelemetryStats | null>(null);
+  const [feed, setFeed] = useState<LiveEvent[]>([]);
+  const [lists, setLists] = useState<FilterList[]>([]);
+  const [catalog, setCatalog] = useState<CatalogRow[]>([]);
+  const [rules, setRules] = useState<CustomRule[]>([]);
+  const [rewrites, setRewrites] = useState<RewriteRule[]>([]);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [safeSearch, setSafeSearch] = useState<SafeSearchRow[]>([]);
+  const [startup, setStartup] = useState<StartupStatus | null>(null);
+  const [checks, setChecks] = useState<DiagnosticCheck[]>([]);
 
-  // Initial Data Fetching from Go Backend / Unified IPC
-  const loadData = useCallback(async () => {
+  const [toggling, setToggling] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [refreshingDiag, setRefreshingDiag] = useState(false);
+  const feedRef = useRef<LiveEvent[]>([]);
+
+  const loadStatic = useCallback(async () => {
+    const [info, config, filters, cat, customRules, transforms, startupState, safe] = await Promise.all([
+      ipc.getAppInfo(),
+      ipc.getSettings(),
+      ipc.getFilterLists(),
+      ipc.getCatalog(),
+      ipc.getCustomRules(),
+      ipc.getRewrites(),
+      ipc.getStartupStatus(),
+      ipc.getSafeSearch(),
+    ]);
+    setAppInfo(info);
+    setSettings(config);
+    setLists(filters);
+    setCatalog(cat);
+    setRules(customRules);
+    setRewrites(transforms);
+    setStartup(startupState);
+    setSafeSearch(safe);
+  }, []);
+
+  const loadLive = useCallback(async () => {
+    const [protection, stats, live] = await Promise.all([
+      ipc.getProtectionStatus(),
+      ipc.getTelemetry(),
+      ipc.getLiveFeed(),
+    ]);
+    setStatus(protection);
+    setTelemetry(stats);
+    feedRef.current = live;
+    setFeed(live);
+  }, []);
+
+  const boot = useCallback(async () => {
+    setBooting(true);
+    setBootError(null);
     try {
-      setIsLoading(true);
-      setLoadError(null);
-
-      const [info, status, logs, filters, rules, cfg, diag, ss, cat, st] = await Promise.all([
-        ipc.getAppInfo(),
-        ipc.getProtectionStatus(),
-        ipc.getSampleQueryLogs(),
-        ipc.getFilterLists(),
-        ipc.getCustomRules(),
-        ipc.getSettings(),
-        ipc.runDiagnostics(),
-        ipc.getSafeSearchSettings(),
-        ipc.getCatalogFilters(),
-        ipc.getStartupStatus(),
-      ]);
-
-      setAppInfo(info);
-      setProtectionStatus(status);
-      setQueryLogs(logs);
-      setFilterLists(filters);
-      setCustomRules(rules);
-      setSettings(cfg);
-      setDiagnostics(diag);
-      setSafeSearchSettings(ss);
-      setCatalog(cat);
-      setStartupStatus(st);
-    } catch (err: any) {
-      console.error('Failed to load initial application state from backend:', err);
-      setLoadError(err?.message || 'Failed to connect to backend process.');
+      await Promise.all([loadStatic(), loadLive()]);
+    } catch (err) {
+      setBootError(errorMessage(err));
     } finally {
-      setIsLoading(false);
+      setBooting(false);
     }
+  }, [loadStatic, loadLive]);
+
+  useEffect(() => {
+    void boot();
+  }, [boot]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    ipc
+      .onQueryEvent((event) => {
+        if (disposed) return;
+        feedRef.current = [event, ...feedRef.current].slice(0, 200);
+        setFeed(feedRef.current);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
-    loadData();
-
-    // 1. Subscribe to real-time query events emitted by Go DNS engine
-    const unsubscribeQuery = ipc.onQueryEvent((entry: any) => {
-      if (!entry) return;
-      const normalizedEntry = new models.QueryLogEntry({
-        id: entry.id || `evt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-        timestamp: entry.timestamp || new Date().toISOString(),
-        domain: entry.domain || '',
-        clientIp: entry.clientIp || '127.0.0.1',
-        queryType: entry.queryType || 'A',
-        status: (entry.status || entry.decision || 'ALLOWED') as any,
-        upstreamLatencyMs: entry.upstreamLatencyMs ?? 0,
-        filterRule: entry.filterRule || entry.matchedRule || 'Passthrough',
-        reason: entry.reason || 'Resolved via engine',
-      });
-
-      setQueryLogs((prev) => {
-        if (prev.some((e) => e.id === normalizedEntry.id)) {
-          return prev;
-        }
-        return [normalizedEntry, ...prev.slice(0, 99)];
-      });
-    });
-
-    // 2. Subscribe to protection status and settings broadcasts
-    const unsubscribeProtection = ipc.onProtectionStatus((status: any) => {
-      if (status) {
-        setProtectionStatus(status);
-      }
-    });
-
-    const unsubscribeSettings = ipc.onSettingsUpdated((cfg: any) => {
-      if (cfg) {
-        setSettings(cfg);
-      }
-    });
-
-    // 3. Periodic sync from SQLite every 1.5s so external queries and state are synced automatically
-    const syncInterval = setInterval(async () => {
-      try {
-        const [freshLogs, freshStatus] = await Promise.all([
-          ipc.getSampleQueryLogs(),
-          ipc.getProtectionStatus(),
-        ]);
-        if (freshStatus) {
-          setProtectionStatus(freshStatus);
-        }
-        if (freshLogs && freshLogs.length > 0) {
-          setQueryLogs((prev) => {
-            if (prev.length === 0 || freshLogs[0].id !== prev[0]?.id) {
-              const existingIds = new Set(freshLogs.map((l) => l.id));
-              const nonDuplicateOld = prev.filter((p) => !existingIds.has(p.id));
-              return [...freshLogs, ...nonDuplicateOld].slice(0, 100);
-            }
-            return prev;
-          });
-        }
-      } catch {
-        // Ignore background polling error
-      }
+    const timer = setInterval(() => {
+      void loadLive().catch(() => undefined);
     }, 1500);
+    return () => clearInterval(timer);
+  }, [loadLive]);
 
-    return () => {
-      unsubscribeQuery();
-      unsubscribeProtection();
-      unsubscribeSettings();
-      clearInterval(syncInterval);
-    };
-  }, [loadData]);
-
-  // Action Handlers bound to IPC
-  const handleToggleProtection = async (enabled: boolean) => {
+  async function toggleProtection(enabled: boolean) {
+    setToggling(true);
+    setActionError(null);
     try {
-      const status = await ipc.toggleProtection(enabled);
-      setProtectionStatus(status);
+      const next = await ipc.setProtection(enabled);
+      setStatus(next);
+      setTelemetry(await ipc.getTelemetry());
+      if (next.message.includes('administrator')) setActionError(next.message);
     } catch (err) {
-      console.error('Failed to toggle protection:', err);
+      setActionError(errorMessage(err));
+    } finally {
+      setToggling(false);
     }
-  };
+  }
 
-  const handleSimulateQuery = async (domain: string, queryType: string = 'A') => {
+  async function refreshDiagnostics() {
+    setRefreshingDiag(true);
     try {
-      const entry = await ipc.simulateQuery(domain, queryType);
-      if (entry) {
-        setQueryLogs((prev) => {
-          if (prev.some((e) => e.id === entry.id)) return prev;
-          return [entry, ...prev.slice(0, 99)];
-        });
-      }
+      setChecks(await ipc.runDiagnostics());
     } catch (err) {
-      console.error('Failed to simulate test query:', err);
+      setActionError(errorMessage(err));
+    } finally {
+      setRefreshingDiag(false);
     }
-  };
+  }
 
-  const handleToggleFilter = async (id: string, enabled: boolean) => {
-    try {
-      const updated = await ipc.toggleFilterList(id, enabled);
-      setFilterLists(updated);
-    } catch (err) {
-      console.error('Failed to toggle filter list:', err);
-    }
-  };
+  async function reloadLists() {
+    const [filters, cat] = await Promise.all([ipc.getFilterLists(), ipc.getCatalog()]);
+    setLists(filters);
+    setCatalog(cat);
+  }
 
-  const handleRefreshAllFilters = async () => {
-    try {
-      await ipc.refreshAllFilterLists();
-      const updated = await ipc.getFilterLists();
-      setFilterLists(updated);
-    } catch (err) {
-      console.error('Failed to refresh all filter lists:', err);
-    }
-  };
-
-  const handleRefreshSingleFilter = async (id: string) => {
-    try {
-      await ipc.refreshFilterList(id);
-      const updated = await ipc.getFilterLists();
-      setFilterLists(updated);
-    } catch (err) {
-      console.error(`Failed to refresh filter list ${id}:`, err);
-    }
-  };
-
-  const handleAddFilterSubscription = async (
-    name: string,
-    url: string,
-    format: string,
-    category: string = 'Custom',
-    description: string = 'User added filter subscription'
-  ) => {
-    await ipc.addFilterSubscriptionWithMetadata(name, url, format, category, description);
-    const [updatedLists, updatedCat] = await Promise.all([
-      ipc.getFilterLists(),
-      ipc.getCatalogFilters(),
-    ]);
-    setFilterLists(updatedLists);
-    setCatalog(updatedCat);
-  };
-
-  const handleSubscribeCatalog = async (catalogId: string) => {
-    await ipc.subscribeCatalogFilter(catalogId);
-    const [updatedLists, updatedCat] = await Promise.all([
-      ipc.getFilterLists(),
-      ipc.getCatalogFilters(),
-    ]);
-    setFilterLists(updatedLists);
-    setCatalog(updatedCat);
-  };
-
-  const handleDeleteFilterSubscription = async (id: string) => {
-    await ipc.deleteFilterSubscription(id);
-    const [updatedLists, updatedCat] = await Promise.all([
-      ipc.getFilterLists(),
-      ipc.getCatalogFilters(),
-    ]);
-    setFilterLists(updatedLists);
-    setCatalog(updatedCat);
-  };
-
-  const handleAddCustomRule = async (domain: string, action: string, notes: string) => {
-    const newRule = await ipc.addCustomRule(domain, action, notes);
-    setCustomRules((prev) => [newRule, ...prev]);
-  };
-
-  const handleUpdateCustomRule = async (
-    id: string,
-    action: string,
-    notes: string,
-    enabled: boolean
-  ) => {
-    await ipc.updateCustomRule(id, action, notes, enabled);
-    setCustomRules((prev) =>
-      prev.map((r) =>
-        r.id === id ? new models.CustomRule({ ...r, action, notes, enabled }) : r
-      )
-    );
-  };
-
-  const handleToggleCustomRule = async (id: string, enabled: boolean) => {
-    await ipc.toggleCustomRule(id, enabled);
-    setCustomRules((prev) =>
-      prev.map((r) => (r.id === id ? new models.CustomRule({ ...r, enabled }) : r))
-    );
-  };
-
-  const handleDeleteCustomRule = async (id: string) => {
-    await ipc.deleteCustomRule(id);
-    setCustomRules((prev) => prev.filter((r) => r.id !== id));
-  };
-
-  const handleUpdateUpstream = async (url: string) => {
-    await ipc.updateUpstreamDoH(url);
-    const [updatedCfg, updatedStatus, updatedDiag] = await Promise.all([
-      ipc.getSettings(),
-      ipc.getProtectionStatus(),
-      ipc.runDiagnostics(),
-    ]);
-    setSettings(updatedCfg);
-    setProtectionStatus(updatedStatus);
-    setDiagnostics(updatedDiag);
-  };
-
-  const handleRefreshDiagnostics = async () => {
-    const diag = await ipc.runDiagnostics();
-    setDiagnostics(diag);
-  };
-
-  const handleToggleSafeSearch = async (providerId: string, enabled: boolean) => {
-    try {
-      const updated = await ipc.toggleSafeSearch(providerId, enabled);
-      setSafeSearchSettings(updated);
-    } catch (err) {
-      console.error(`Failed to toggle SafeSearch for ${providerId}:`, err);
-      throw err;
-    }
-  };
-
-  const handleToggleStartup = async (enabled: boolean) => {
-    try {
-      const updated = await ipc.setStartWithWindows(enabled);
-      setStartupStatus(updated);
-    } catch (err) {
-      console.error('Failed to update startup configuration:', err);
-      throw err;
-    }
-  };
+  async function reloadRules() {
+    const [customRules, transforms] = await Promise.all([ipc.getCustomRules(), ipc.getRewrites()]);
+    setRules(customRules);
+    setRewrites(transforms);
+  }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#1B1E26] text-[#E8E0D0] relative">
-      {/* Authentic CRT Scanline Overlay across Terminal */}
-      <div className="pointer-events-none fixed inset-0 z-50 crt-scanlines opacity-35" />
-
-      {/* Retro Splash Screen Overlay */}
-      {showSplash && (
+    <div className="flex h-screen w-screen overflow-hidden bg-[#0d1117] text-[#f0f6fc]">
+      {showSplash ? (
         <SplashScreen
-          version={appInfo?.version || 'v0.4.0'}
-          isReady={!isLoading && !loadError}
-          error={loadError}
-          onRetry={loadData}
+          version={appInfo?.version ?? '0.5.0'}
+          isReady={!booting && !bootError}
+          error={bootError}
+          onRetry={boot}
           onDismiss={() => setShowSplash(false)}
         />
-      )}
+      ) : null}
 
-      {/* Desktop Sidebar */}
       <Sidebar
-        currentTab={currentTab}
-        onSelectTab={setCurrentTab}
-        appVersion={appInfo?.version || 'v0.4.0'}
-        isProtected={protectionStatus?.isActive ?? true}
-        onToggleProtection={handleToggleProtection}
+        currentTab={tab}
+        onSelectTab={setTab}
+        appVersion={appInfo ? `v${appInfo.version}` : 'v0.5.0'}
+        isProtected={status?.armed ?? false}
       />
 
-      {/* Main Content Workspace */}
-      <div className="flex-1 flex flex-col h-screen overflow-hidden relative">
-        {/* Top Desktop Bar */}
-        <header className="h-14 border-b-2 border-[#373E4F] bg-[#14161E] flex items-center justify-between px-6 shrink-0 select-none">
-          <div className="flex items-center gap-3">
-            <span className="font-['VT323',monospace] text-2xl font-bold tracking-wider text-[#33FF00] glow-green">
-              {'>'} BLOCKADS TERMINAL
-            </span>
-            <span className="text-xs text-[#555E70] font-mono">/</span>
-            <span className="text-sm font-mono font-bold uppercase tracking-wider text-[#D2B48C]">
-              {currentTab}
-            </span>
+      <div className="flex h-screen min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="flex h-16 shrink-0 items-center justify-between gap-4 border-b border-[#21262d] bg-[#0d1117] px-6">
+          <div className="min-w-0">
+            <h1 className="truncate text-[20px] font-semibold leading-7">{TAB_TITLE[tab]}</h1>
+            <p className="truncate text-[12px] leading-4 text-[#8b949e]">
+              {status?.armed ? 'System DNS routed through BlockAds' : 'Protection is off. Windows keeps its own DNS.'}
+            </p>
           </div>
 
-          <div className="flex items-center gap-3">
-            <NeoBadge variant={protectionStatus?.isActive ?? true ? 'success' : 'warning'} size="sm">
-              <span className="w-1.5 h-1.5 rounded-full bg-current mr-1 inline-block animate-ping" />
-              {protectionStatus?.isActive ?? true ? 'MAGNETIC HEAD: ENGAGED' : 'MAGNETIC HEAD: IDLE'}
+          <div className="flex shrink-0 items-center gap-2">
+            <NeoBadge tone={status?.armed ? 'active' : 'idle'}>
+              {status?.armed ? 'Protected' : 'Unprotected'}
             </NeoBadge>
-
             <button
-              onClick={loadData}
-              title="Refresh telemetry & status from Go engine"
-              className="p-2 rounded-lg border-2 border-[#414A5D] bg-[#222733] hover:bg-[#2B3242] hover:border-[#33FF00] text-[#E8E0D0] hover:text-[#33FF00] transition-all cursor-pointer shadow-[0_2px_6px_rgba(0,0,0,0.3)]"
+              type="button"
+              onClick={() => void boot()}
+              aria-label="Reload engine state"
+              title="Reload engine state"
+              className="flex h-10 w-10 items-center justify-center rounded-full text-[#8b949e] transition-colors hover:bg-[#21262d] hover:text-[#f0f6fc] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#39d353]"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-[#33FF00]' : ''}`} />
+              <RefreshCw className={`h-4 w-4 ${booting ? 'animate-spin text-[#39d353]' : ''}`} />
             </button>
           </div>
         </header>
 
-        {/* Scrollable View Container */}
-        <main className="flex-1 overflow-y-auto p-6 bg-[#181B23]">
-          {loadError ? (
-            <div className="p-6 bg-[#2B1010] border-2 border-[#661E1E] rounded-lg shadow-lg space-y-3 max-w-lg mx-auto mt-12">
-              <div className="flex items-center gap-2 text-sm font-mono font-bold text-[#FF4D4D]">
-                <AlertTriangle className="w-5 h-5 text-[#FF4D4D]" />
-                <span>TERMINAL INITIALIZATION HALT</span>
+        <main className="flex-1 overflow-y-auto px-6 py-5">
+          {bootError && !showSplash ? (
+            <div className="mx-auto mt-16 max-w-md rounded-2xl bg-[#3f1518] p-5">
+              <div className="flex items-center gap-2 text-[14px] font-semibold text-[#fca5a5]">
+                <AlertTriangle className="h-4 w-4" />
+                Engine link failed
               </div>
-              <p className="text-xs text-[#E8E0D0] leading-relaxed font-mono bg-[#14161E] p-3 rounded border border-[#4A1F1F]">
-                {loadError}
-              </p>
+              <p className="mt-2 text-[13px] leading-5 text-[#f0f6fc]">{bootError}</p>
               <button
-                onClick={loadData}
-                className="px-4 py-2 bg-[#CC0000] text-white font-mono font-bold text-xs uppercase rounded-lg border-2 border-[#990000] hover:bg-[#E60000] cursor-pointer"
+                type="button"
+                onClick={() => void boot()}
+                className="mt-4 h-10 rounded-full bg-[#da3633] px-4 text-[13px] font-medium text-white hover:bg-[#e34949]"
               >
-                Re-initialize Channel
+                Retry connection
               </button>
             </div>
           ) : (
             <>
-              {currentTab === 'dashboard' && (
+              {tab === 'dashboard' ? (
                 <DashboardView
-                  protectionStatus={protectionStatus}
-                  sampleLogs={queryLogs}
-                  filterLists={filterLists}
-                  onNavigate={setCurrentTab}
-                  onToggleProtection={handleToggleProtection}
-                  onSimulateQuery={handleSimulateQuery}
+                  status={status}
+                  telemetry={telemetry}
+                  feed={feed}
+                  onToggle={toggleProtection}
+                  busy={toggling}
+                  error={actionError}
                 />
-              )}
+              ) : null}
 
-              {currentTab === 'querylog' && (
-                <QueryLogView
-                  logs={queryLogs}
-                  onSimulateQuery={handleSimulateQuery}
-                  onRefresh={loadData}
-                />
-              )}
+              {tab === 'querylog' ? <QueryLogView feed={feed} /> : null}
 
-              {currentTab === 'filters' && (
-                <FilterListsView
-                  filterLists={filterLists}
-                  catalog={catalog}
-                  onToggleFilter={handleToggleFilter}
-                  onRefreshAll={handleRefreshAllFilters}
-                  onRefreshSingle={handleRefreshSingleFilter}
-                  onAddSubscription={handleAddFilterSubscription}
-                  onSubscribeCatalog={handleSubscribeCatalog}
-                  onDeleteSubscription={handleDeleteFilterSubscription}
-                />
-              )}
+              {tab === 'filters' ? (
+                <FilterListsView lists={lists} catalog={catalog} onChanged={reloadLists} />
+              ) : null}
 
-              {currentTab === 'rules' && (
-                <CustomRulesView
-                  rules={customRules}
-                  onAddRule={handleAddCustomRule}
-                  onUpdateRule={handleUpdateCustomRule}
-                  onToggleRule={handleToggleCustomRule}
-                  onDeleteRule={handleDeleteCustomRule}
-                />
-              )}
+              {tab === 'rules' ? (
+                <CustomRulesView rules={rules} rewrites={rewrites} onChanged={reloadRules} />
+              ) : null}
 
-              {currentTab === 'settings' && (
+              {tab === 'settings' ? (
                 <SettingsView
                   settings={settings}
-                  safeSearchSettings={safeSearchSettings}
-                  startupStatus={startupStatus}
+                  safeSearch={safeSearch}
+                  startup={startup}
                   appInfo={appInfo}
-                  onUpdateUpstream={handleUpdateUpstream}
-                  onToggleSafeSearch={handleToggleSafeSearch}
-                  onToggleStartup={handleToggleStartup}
+                  onChanged={async () => {
+                    await loadStatic();
+                    await loadLive();
+                  }}
                 />
-              )}
+              ) : null}
 
-              {currentTab === 'diagnostics' && (
+              {tab === 'diagnostics' ? (
                 <DiagnosticsView
                   appInfo={appInfo}
-                  diagnostics={diagnostics}
-                  onRefreshDiagnostics={handleRefreshDiagnostics}
+                  checks={checks}
+                  onRefresh={() => void refreshDiagnostics()}
+                  refreshing={refreshingDiag}
                 />
-              )}
+              ) : null}
             </>
           )}
         </main>

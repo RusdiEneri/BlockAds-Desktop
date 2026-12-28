@@ -84,7 +84,7 @@ jobs:
                 `🎉 Thank you @${pr.user.login} for your contribution to **BlockAds Desktop**!`,
                 '',
                 'Automated CI checks will now run on your pull request. Before merging, please ensure:',
-                '- [ ] All unit and integration tests pass (`go test -count=1 ./...`).',
+                '- [ ] All unit and integration tests pass (`cargo test --all-targets`).',
                 '- [ ] Frontend compiles without lint/type errors (`npm run build` in `frontend/`).',
                 '- [ ] No temporary debug statements, mock secrets, or unwanted artifacts are included.',
                 `- [ ] Your code adheres to [CONTRIBUTING.md](https://github.com/${context.repo.owner}/${context.repo.repo}/blob/master/CONTRIBUTING.md).`
