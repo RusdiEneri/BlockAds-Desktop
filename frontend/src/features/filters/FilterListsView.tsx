@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Clock, Plus, RefreshCw, Star } from 'lucide-react';
+import { Clock, Pencil, Plus, RefreshCw, Search, Star } from 'lucide-react';
 import { NeoCard } from '../../components/NeoCard';
 import { NeoBadge } from '../../components/NeoBadge';
 import { NeoButton } from '../../components/NeoButton';
@@ -16,6 +16,12 @@ interface FilterListsViewProps {
 }
 
 const INTERVAL_OPTIONS = [0, 6, 12, 24, 48] as const;
+const FORMAT_OPTIONS = [
+  { id: 'auto', label: 'Auto detect' },
+  { id: 'adblock', label: 'Adblock (||domain^)' },
+  { id: 'hosts', label: 'Hosts (0.0.0.0 / 127.0.0.1)' },
+  { id: 'domains', label: 'Plain domains' },
+] as const;
 
 function statusBadge(list: FilterList) {
   if (!list.enabled) return <NeoBadge tone="neutral">Off</NeoBadge>;
@@ -27,17 +33,26 @@ function statusBadge(list: FilterList) {
 const FIELD =
   'h-9 w-full rounded-[8px] border border-[var(--color-border-strong)] bg-[var(--color-bg)] px-3 text-[13px] text-[var(--color-on-surface)] outline-none placeholder:text-[var(--color-on-surface-variant)] focus:border-[var(--color-primary)]';
 
-/* Single-layer hairline list inspired by 7.png (zero nested bordered cards). */
+/* Single-layer hairline list inspired by 7.png with full CRUD (Create, Read, Edit, Toggle, Star, Delete). */
 export function FilterListsView({ lists, catalog, onChanged, dict }: FilterListsViewProps) {
   const [categoryTab, setCategoryTab] = useState<string>('All');
+  const [search, setSearch] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [url, setUrl] = useState('');
+  const [customFormat, setCustomFormat] = useState('auto');
   const [preview, setPreview] = useState<FilterPreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [scheduler, setScheduler] = useState<SchedulerStatus | null>(null);
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editUrl, setEditUrl] = useState('');
+  const [editFormat, setEditFormat] = useState('auto');
+  const [editCategory, setEditCategory] = useState('Custom');
+  const [editDesc, setEditDesc] = useState('');
 
   useEffect(() => {
     let cancelled = false;
@@ -64,17 +79,34 @@ export function FilterListsView({ lists, catalog, onChanged, dict }: FilterLists
     [lists]
   );
 
+  const query = search.trim().toLowerCase();
+
   const visibleLists = useMemo(() => {
-    if (categoryTab === 'All') return lists;
-    if (categoryTab === 'Starred') return lists.filter((l) => l.starred);
-    return lists.filter((l) => (l.category || 'Custom') === categoryTab);
-  }, [lists, categoryTab]);
+    const byTab =
+      categoryTab === 'All'
+        ? lists
+        : categoryTab === 'Starred'
+          ? lists.filter((l) => l.starred)
+          : lists.filter((l) => (l.category || 'Custom') === categoryTab);
+    if (!query) return byTab;
+    return byTab.filter(
+      (l) =>
+        l.name.toLowerCase().includes(query) ||
+        l.sourceUrl.toLowerCase().includes(query) ||
+        (l.category || '').toLowerCase().includes(query)
+    );
+  }, [lists, categoryTab, query]);
 
   const visibleCatalog = useMemo(() => {
     if (categoryTab === 'All') return catalog;
     if (categoryTab === 'Starred') return catalog.filter((c) => starredUrls.has(c.sourceUrl));
     return catalog.filter((c) => c.category === categoryTab);
   }, [catalog, categoryTab, starredUrls]);
+
+  const failedLists = useMemo(
+    () => lists.filter((l) => l.enabled && l.lastStatus === 'error'),
+    [lists]
+  );
 
   async function run(id: string, action: () => Promise<unknown>, success: string) {
     setBusyId(id);
@@ -83,11 +115,11 @@ export function FilterListsView({ lists, catalog, onChanged, dict }: FilterLists
     try {
       await action();
       setNotice(success);
-      onChanged();
     } catch (err) {
       setError(errorMessage(err));
     } finally {
       setBusyId(null);
+      onChanged();
     }
   }
 
@@ -113,8 +145,11 @@ export function FilterListsView({ lists, catalog, onChanged, dict }: FilterLists
   async function previewUrl() {
     setPreviewing(true);
     setError(null);
+    setNotice(null);
     try {
-      setPreview(await ipc.previewFilterUrl(url.trim()));
+      const result = await ipc.previewFilterUrl(url.trim());
+      setPreview(result);
+      setCustomFormat(result.format || 'auto');
     } catch (err) {
       setPreview(null);
       setError(errorMessage(err));
@@ -130,17 +165,94 @@ export function FilterListsView({ lists, catalog, onChanged, dict }: FilterLists
     category: string,
     description: string
   ) {
-    await run(
-      sourceUrl,
-      () =>
-        ipc
-          .addFilterSubscription(name, sourceUrl, format, category, description)
-          .then((created: FilterList) => ipc.refreshFilter(created.id)),
-      `${name} subscribed.`
-    );
-    setShowAdd(false);
-    setPreview(null);
-    setUrl('');
+    setBusyId(sourceUrl);
+    setError(null);
+    setNotice(null);
+    try {
+      const created = await ipc.addFilterSubscription(
+        name,
+        sourceUrl,
+        format || 'auto',
+        category,
+        description
+      );
+      const updated = await ipc.refreshFilter(created.id);
+      setNotice(`${created.name}: ${updated.message}`);
+      setShowAdd(false);
+      setPreview(null);
+      setUrl('');
+      setCustomFormat('auto');
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusyId(null);
+      onChanged();
+    }
+  }
+
+  async function retryFailed() {
+    if (failedLists.length === 0) return;
+    setBusyId('retry-failed');
+    setError(null);
+    setNotice(null);
+    let ok = 0;
+    let errCount = 0;
+    let lastErr = '';
+    for (const item of failedLists) {
+      try {
+        await ipc.refreshFilter(item.id);
+        ok += 1;
+      } catch (err) {
+        errCount += 1;
+        lastErr = errorMessage(err);
+      }
+    }
+    setBusyId(null);
+    onChanged();
+    if (errCount === 0) {
+      setNotice(`Retried ${ok} list(s); all updated cleanly.`);
+    } else {
+      setError(`${ok} succeeded, ${errCount} failed. Last error: ${lastErr}`);
+    }
+  }
+
+  function startEdit(list: FilterList) {
+    setEditingId(list.id);
+    setEditName(list.name);
+    setEditUrl(list.sourceUrl);
+    setEditFormat(list.format || 'auto');
+    setEditCategory(list.category || 'Custom');
+    setEditDesc(list.description || '');
+    setError(null);
+    setNotice(null);
+  }
+
+  async function saveEdit(listId: string, refreshAfter: boolean) {
+    setBusyId(listId);
+    setError(null);
+    setNotice(null);
+    try {
+      await ipc.updateFilterSubscription({
+        id: listId,
+        name: editName.trim(),
+        sourceUrl: editUrl.trim(),
+        format: editFormat,
+        category: editCategory.trim() || 'Custom',
+        description: editDesc.trim(),
+      });
+      if (refreshAfter) {
+        const res = await ipc.refreshFilter(listId);
+        setNotice(`${editName.trim() || 'Subscription'} saved. ${res.message}`);
+      } else {
+        setNotice(`${editName.trim() || 'Subscription'} updated.`);
+      }
+      setEditingId(null);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusyId(null);
+      onChanged();
+    }
   }
 
   const active = lists.filter((list) => list.enabled);
@@ -162,7 +274,6 @@ export function FilterListsView({ lists, catalog, onChanged, dict }: FilterLists
         </p>
       ) : null}
 
-      {/* Flat summary + segmented schedule strip */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--color-border)] pb-3">
         <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
           <span className="num text-[14px] font-semibold text-[var(--color-on-surface)]">
@@ -205,7 +316,6 @@ export function FilterListsView({ lists, catalog, onChanged, dict }: FilterLists
         </div>
       </div>
 
-      {/* Category tabs */}
       <div
         role="tablist"
         aria-label="Filter categories"
@@ -243,13 +353,23 @@ export function FilterListsView({ lists, catalog, onChanged, dict }: FilterLists
         })}
       </div>
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.15fr_1fr]">
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.18fr_1fr]">
         <NeoCard
           title="Subscriptions"
-          subtitle="Toggle to enable or pause a list in the active trie"
+          subtitle="Supports Adblock (||domain^), hosts, and plain domain lists"
           noPadding
           headerAction={
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
+              {failedLists.length > 0 ? (
+                <NeoButton
+                  size="sm"
+                  variant="outlined"
+                  disabled={busyId !== null}
+                  onClick={() => void retryFailed()}
+                >
+                  {busyId === 'retry-failed' ? 'Retrying' : `Retry failed (${failedLists.length})`}
+                </NeoButton>
+              ) : null}
               <NeoButton
                 size="sm"
                 variant="outlined"
@@ -271,178 +391,355 @@ export function FilterListsView({ lists, catalog, onChanged, dict }: FilterLists
           }
         >
           {showAdd ? (
-            <div className="border-b border-[var(--color-border)] bg-[var(--color-bg)] px-5 py-4">
-              <label
-                htmlFor="filter-url"
-                className="mb-1.5 block text-[12px] font-medium text-[var(--color-on-surface-variant)]"
-              >
-                Hosts or domain list URL (https only)
-              </label>
-              <div className="flex gap-2">
-                <input
-                  id="filter-url"
-                  value={url}
-                  onChange={(event) => {
-                    setUrl(event.target.value);
-                    setPreview(null);
-                  }}
-                  placeholder="https://example.com/hosts.txt"
-                  className={FIELD}
-                />
+            <div className="flex flex-col gap-3 border-b border-[var(--color-border)] bg-[var(--color-bg)] px-5 py-4">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_180px]">
+                <div>
+                  <label
+                    htmlFor="filter-url"
+                    className="mb-1 block text-[12px] font-medium text-[var(--color-on-surface-variant)]"
+                  >
+                    Filter list URL (https only)
+                  </label>
+                  <input
+                    id="filter-url"
+                    value={url}
+                    onChange={(event) => {
+                      setUrl(event.target.value);
+                      setPreview(null);
+                    }}
+                    placeholder="https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.txt"
+                    className={`mono-data ${FIELD} placeholder:font-sans`}
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="filter-format"
+                    className="mb-1 block text-[12px] font-medium text-[var(--color-on-surface-variant)]"
+                  >
+                    Format
+                  </label>
+                  <select
+                    id="filter-format"
+                    value={customFormat}
+                    onChange={(event) => setCustomFormat(event.target.value)}
+                    className={FIELD}
+                  >
+                    {FORMAT_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
                 <NeoButton
-                  size="md"
-                  variant="tonal"
-                  disabled={!url.trim() || previewing}
+                  size="sm"
+                  variant="outlined"
+                  disabled={!url.trim() || previewing || busyId !== null}
                   onClick={() => void previewUrl()}
                 >
-                  {previewing ? 'Checking' : 'Inspect'}
+                  {previewing ? 'Inspecting' : 'Inspect'}
+                </NeoButton>
+                <NeoButton
+                  size="sm"
+                  disabled={!url.trim() || busyId !== null}
+                  onClick={() =>
+                    void subscribe(
+                      preview?.normalizedUrl ?? url.trim(),
+                      preview?.detectedName ?? '',
+                      customFormat,
+                      'Custom',
+                      preview?.description ?? ''
+                    )
+                  }
+                >
+                  {busyId ? 'Adding...' : 'Add & fetch'}
                 </NeoButton>
               </div>
 
               {preview ? (
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-border)] pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--color-border)] pt-3">
                   <div className="min-w-0">
                     <p className="text-[13px] font-semibold text-[var(--color-on-surface)]">
                       {preview.detectedName}
                     </p>
                     <p className="mono-data mt-0.5 text-[11px] text-[var(--color-on-surface-variant)]">
-                      {preview.format} · {preview.ruleCount.toLocaleString('en-US')} domains
+                      Detected format: {preview.format} · {preview.ruleCount.toLocaleString('en-US')}{' '}
+                      domains ready (cached for instant subscribe)
                     </p>
                   </div>
                   {preview.isAlreadySubscribed ? (
                     <NeoBadge tone="warn">Already added</NeoBadge>
-                  ) : (
-                    <NeoButton
-                      size="sm"
-                      onClick={() =>
-                        void subscribe(
-                          preview.normalizedUrl,
-                          preview.detectedName,
-                          preview.format,
-                          'Custom',
-                          preview.description
-                        )
-                      }
-                    >
-                      Subscribe
-                    </NeoButton>
-                  )}
+                  ) : null}
                 </div>
               ) : null}
             </div>
           ) : null}
 
+          {lists.length > 0 ? (
+            <div className="border-b border-[var(--color-border)] px-5 py-2.5">
+              <div className="relative">
+                <Search
+                  aria-hidden="true"
+                  className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--color-on-surface-variant)]"
+                />
+                <input
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Filter subscriptions by name or URL"
+                  aria-label="Filter subscriptions"
+                  className={`pl-8 ${FIELD}`}
+                />
+              </div>
+            </div>
+          ) : null}
+
           {visibleLists.length === 0 ? (
             <p className="px-5 py-12 text-center text-[13px] leading-5 text-[var(--color-on-surface-variant)]">
-              {categoryTab === 'All'
-                ? 'No subscriptions yet. Add one from the catalog or paste an HTTPS hosts file URL.'
-                : categoryTab === 'Starred'
-                  ? 'No starred lists yet. Click the star next to any subscription to pin it here.'
-                  : `No subscriptions in ${categoryTab}.`}
+              {lists.length === 0
+                ? 'No subscriptions yet. Add one from the catalog or paste an HTTPS filter list URL.'
+                : query
+                  ? 'No subscriptions match that search.'
+                  : categoryTab === 'Starred'
+                    ? 'No starred lists yet. Click the star next to any subscription to pin it here.'
+                    : `No subscriptions in ${categoryTab}.`}
             </p>
           ) : (
             <ul className="divide-y divide-[var(--color-border)]">
-              {visibleLists.map((list) => (
-                <li
-                  key={list.id}
-                  className="px-5 py-3.5 transition-colors hover:bg-[var(--color-surface-elevated)]"
-                >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="truncate text-[13.5px] font-semibold text-[var(--color-on-surface)]">
-                          {list.name}
-                        </h3>
-                        {statusBadge(list)}
-                      </div>
-                      <p className="mono-data mt-1 text-[11.5px] text-[var(--color-on-surface-variant)]">
-                        {list.ruleCount.toLocaleString('en-US')} rules · last ok{' '}
-                        {shortTime(list.lastSuccessAt)}
-                      </p>
-                      <p
-                        className="mono-data mt-0.5 truncate text-[11px] text-[var(--color-on-surface-variant)]"
-                        title={list.sourceUrl}
+              {visibleLists.map((list) => {
+                const isEditing = editingId === list.id;
+                return (
+                  <li
+                    key={list.id}
+                    className="px-5 py-3.5 transition-colors hover:bg-[var(--color-surface-elevated)]"
+                  >
+                    {isEditing ? (
+                      <form
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void saveEdit(list.id, false);
+                        }}
+                        className="flex flex-col gap-3"
                       >
-                        {list.sourceUrl}
-                      </p>
-                      {list.lastError ? (
-                        <p className="mt-1.5 text-[11.5px] text-[var(--color-danger)]">
-                          {list.lastError}
-                        </p>
-                      ) : null}
-                      <div className="mt-2 flex items-center gap-3">
-                        <button
-                          type="button"
-                          disabled={busyId !== null}
-                          onClick={() =>
-                            void run(
-                              list.id,
-                              () => ipc.refreshFilter(list.id),
-                              `${list.name} refreshed.`
-                            )
-                          }
-                          className="text-[11.5px] font-medium text-[var(--color-primary)] hover:underline disabled:opacity-50"
-                        >
-                          {busyId === list.id ? 'Downloading...' : 'Refresh'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyId !== null}
-                          onClick={() =>
-                            void run(
-                              list.id,
-                              () => ipc.deleteFilterList(list.id),
-                              `${list.name} removed.`
-                            )
-                          }
-                          className="text-[11.5px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-danger)] disabled:opacity-50"
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    </div>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div>
+                            <label
+                              htmlFor={`edit-name-${list.id}`}
+                              className="mb-1 block text-[11px] text-[var(--color-on-surface-variant)]"
+                            >
+                              Name
+                            </label>
+                            <input
+                              id={`edit-name-${list.id}`}
+                              value={editName}
+                              onChange={(event) => setEditName(event.target.value)}
+                              className={FIELD}
+                              required
+                            />
+                          </div>
+                          <div>
+                            <label
+                              htmlFor={`edit-cat-${list.id}`}
+                              className="mb-1 block text-[11px] text-[var(--color-on-surface-variant)]"
+                            >
+                              Category
+                            </label>
+                            <input
+                              id={`edit-cat-${list.id}`}
+                              value={editCategory}
+                              onChange={(event) => setEditCategory(event.target.value)}
+                              className={FIELD}
+                            />
+                          </div>
+                        </div>
 
-                    <div className="flex shrink-0 items-center gap-2 pt-0.5">
-                      <button
-                        type="button"
-                        aria-label={list.starred ? `Unstar ${list.name}` : `Star ${list.name}`}
-                        aria-pressed={list.starred}
-                        disabled={busyId === list.id}
-                        onClick={() =>
-                          void run(
-                            list.id,
-                            () => ipc.toggleFilterStar(list.id, !list.starred),
-                            list.starred ? `${list.name} unstarred.` : `${list.name} starred.`
-                          )
-                        }
-                        className={`flex h-8 w-8 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--color-surface-hover)] ${
-                          list.starred
-                            ? 'text-[var(--color-warn)]'
-                            : 'text-[var(--color-on-surface-variant)]'
-                        }`}
-                      >
-                        <Star
-                          aria-hidden="true"
-                          className="h-4 w-4"
-                          fill={list.starred ? 'currentColor' : 'none'}
-                        />
-                      </button>
-                      <ToggleSwitch
-                        checked={list.enabled}
-                        disabled={busyId === list.id}
-                        label={`Toggle ${list.name}`}
-                        onChange={(checked) =>
-                          void run(
-                            list.id,
-                            () => ipc.toggleFilterList(list.id, checked),
-                            `${list.name} ${checked ? 'enabled' : 'disabled'}.`
-                          )
-                        }
-                      />
-                    </div>
-                  </div>
-                </li>
-              ))}
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_180px]">
+                          <div>
+                            <label
+                              htmlFor={`edit-url-${list.id}`}
+                              className="mb-1 block text-[11px] text-[var(--color-on-surface-variant)]"
+                            >
+                              Source URL (https)
+                            </label>
+                            <input
+                              id={`edit-url-${list.id}`}
+                              value={editUrl}
+                              onChange={(event) => setEditUrl(event.target.value)}
+                              className={`mono-data ${FIELD}`}
+                              required
+                            />
+                          </div>
+                          <div>
+                            <label
+                              htmlFor={`edit-fmt-${list.id}`}
+                              className="mb-1 block text-[11px] text-[var(--color-on-surface-variant)]"
+                            >
+                              Format
+                            </label>
+                            <select
+                              id={`edit-fmt-${list.id}`}
+                              value={editFormat}
+                              onChange={(event) => setEditFormat(event.target.value)}
+                              className={FIELD}
+                            >
+                              {FORMAT_OPTIONS.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor={`edit-desc-${list.id}`}
+                            className="mb-1 block text-[11px] text-[var(--color-on-surface-variant)]"
+                          >
+                            Description
+                          </label>
+                          <input
+                            id={`edit-desc-${list.id}`}
+                            value={editDesc}
+                            onChange={(event) => setEditDesc(event.target.value)}
+                            className={FIELD}
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap gap-2">
+                          <NeoButton
+                            size="sm"
+                            disabled={busyId !== null}
+                            onClick={() => void saveEdit(list.id, true)}
+                          >
+                            {busyId === list.id ? 'Saving...' : 'Save & refresh'}
+                          </NeoButton>
+                          <NeoButton type="submit" size="sm" variant="outlined" disabled={busyId !== null}>
+                            Save only
+                          </NeoButton>
+                          <NeoButton
+                            size="sm"
+                            variant="text"
+                            disabled={busyId !== null}
+                            onClick={() => setEditingId(null)}
+                          >
+                            Cancel
+                          </NeoButton>
+                        </div>
+                      </form>
+                    ) : (
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="truncate text-[13.5px] font-semibold text-[var(--color-on-surface)]">
+                              {list.name}
+                            </h3>
+                            {statusBadge(list)}
+                            <span className="mono-data rounded-[4px] bg-[var(--color-surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--color-on-surface-variant)]">
+                              {list.format}
+                            </span>
+                          </div>
+                          <p className="mono-data mt-1 text-[11.5px] text-[var(--color-on-surface-variant)]">
+                            {list.ruleCount.toLocaleString('en-US')} rules · last ok{' '}
+                            {shortTime(list.lastSuccessAt)}
+                          </p>
+                          <p
+                            className="mono-data mt-0.5 truncate text-[11px] text-[var(--color-on-surface-variant)]"
+                            title={list.sourceUrl}
+                          >
+                            {list.sourceUrl}
+                          </p>
+                          {list.lastError ? (
+                            <p className="mt-1.5 text-[11.5px] text-[var(--color-danger)]">
+                              {list.lastError}
+                            </p>
+                          ) : null}
+                          <div className="mt-2 flex items-center gap-3">
+                            <button
+                              type="button"
+                              disabled={busyId !== null}
+                              onClick={() =>
+                                void run(
+                                  list.id,
+                                  () => ipc.refreshFilter(list.id),
+                                  `${list.name} refreshed.`
+                                )
+                              }
+                              className="text-[11.5px] font-medium text-[var(--color-primary)] hover:underline disabled:opacity-50"
+                            >
+                              {busyId === list.id ? 'Downloading...' : 'Refresh'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId !== null}
+                              onClick={() => startEdit(list)}
+                              className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)] disabled:opacity-50"
+                            >
+                              <Pencil aria-hidden="true" className="h-3 w-3" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId !== null}
+                              onClick={() =>
+                                void run(
+                                  list.id,
+                                  () => ipc.deleteFilterList(list.id),
+                                  `${list.name} removed.`
+                                )
+                              }
+                              className="text-[11.5px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-danger)] disabled:opacity-50"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            aria-label={list.starred ? `Unstar ${list.name}` : `Star ${list.name}`}
+                            aria-pressed={list.starred}
+                            disabled={busyId === list.id}
+                            onClick={() =>
+                              void run(
+                                list.id,
+                                () => ipc.toggleFilterStar(list.id, !list.starred),
+                                list.starred ? `${list.name} unstarred.` : `${list.name} starred.`
+                              )
+                            }
+                            className={`flex h-8 w-8 items-center justify-center rounded-[7px] transition-colors hover:bg-[var(--color-surface-hover)] ${
+                              list.starred
+                                ? 'text-[var(--color-warn)]'
+                                : 'text-[var(--color-on-surface-variant)]'
+                            }`}
+                          >
+                            <Star
+                              aria-hidden="true"
+                              className="h-4 w-4"
+                              fill={list.starred ? 'currentColor' : 'none'}
+                            />
+                          </button>
+                          <ToggleSwitch
+                            checked={list.enabled}
+                            disabled={busyId === list.id}
+                            label={`Toggle ${list.name}`}
+                            onChange={(checked) =>
+                              void run(
+                                list.id,
+                                () => ipc.toggleFilterList(list.id, checked),
+                                `${list.name} ${checked ? 'enabled' : 'disabled'}.`
+                              )
+                            }
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </NeoCard>
@@ -496,7 +793,7 @@ export function FilterListsView({ lists, catalog, onChanged, dict }: FilterLists
                         )
                       }
                     >
-                      Add
+                      {busyId === item.sourceUrl ? 'Adding' : 'Add'}
                     </NeoButton>
                   )}
                 </li>

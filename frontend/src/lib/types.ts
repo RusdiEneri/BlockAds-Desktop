@@ -177,3 +177,12 @@ export interface ImportSummary {
   rewritesAdded: number;
   subscriptionsAdded: number;
 }
+
+export interface FilterUpdateInput {
+  id: string;
+  name: string;
+  sourceUrl: string;
+  format: string;
+  category: string;
+  description: string;
+}

@@ -44,26 +44,26 @@ pub const CATALOG: &[CatalogItem] = &[
         license: "CC BY 3.0",
     },
     CatalogItem {
-        id: "oisd-basic",
-        name: "OISD Basic",
+        id: "oisd-small",
+        name: "OISD Small",
         description: "Large but carefully curated list with a low false positive rate.",
         category: "General",
-        source_url: "https://basic.oisd.nl/",
-        format: "domains",
+        source_url: "https://small.oisd.nl/",
+        format: "adblock",
         homepage: "https://oisd.nl/",
-        maintainer: "Stephan van Velzen",
+        maintainer: "Stephan van Ruth",
         license: "Free for personal use",
     },
     CatalogItem {
         id: "urlhaus",
-        name: "URLhaus",
-        description: "Hostnames currently serving malware, published by abuse.ch.",
+        name: "URLhaus (Malware Filter)",
+        description: "Hostnames currently serving malware, mirrored from abuse.ch URLhaus.",
         category: "Security",
-        source_url: "https://urlhaus.abuse.ch/downloads/hostfile/",
+        source_url: "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt",
         format: "hosts",
-        homepage: "https://urlhaus.abuse.ch/",
-        maintainer: "abuse.ch",
-        license: "CC0",
+        homepage: "https://gitlab.com/malware-filter/urlhaus-filter",
+        maintainer: "abuse.ch / malware-filter",
+        license: "CC0 / MIT",
     },
     CatalogItem {
         id: "dan-pollock",
@@ -111,13 +111,25 @@ pub const CATALOG: &[CatalogItem] = &[
         license: "GPLv3 / CC BY-SA 3.0",
     },
     CatalogItem {
+        id: "hagezi-multi",
+        name: "HaGeZi Multi Normal",
+        description:
+            "Balanced all-round ad, tracker, telemetry, and scam protection in Adblock syntax.",
+        category: "General",
+        source_url: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/multi.txt",
+        format: "adblock",
+        homepage: "https://github.com/hagezi/dns-blocklists",
+        maintainer: "HaGeZi",
+        license: "GPLv3",
+    },
+    CatalogItem {
         id: "abpvn",
         name: "ABPVN",
         description:
             "Regional advertising and tracker filter list maintained for Vietnamese sites.",
         category: "Regional",
         source_url: "https://abpvn.com/android/abpvn.txt",
-        format: "adblock",
+        format: "hosts",
         homepage: "https://abpvn.com/",
         maintainer: "ABPVN",
         license: "Free",
@@ -284,11 +296,7 @@ pub fn extract_preview(source_url: &str, body: &str) -> Preview {
     }
     let parsed_list =
         crate::filter::parse_filter_list(std::io::Cursor::new(body), crate::filter::Format::Auto);
-    let format = if body.lines().any(|l| l.trim_start().starts_with("0.0.0.0")) {
-        "hosts"
-    } else {
-        "domains"
-    };
+    let format = detect_format_from_rules(&parsed_list.rules, body);
     Preview {
         source_url: source_url.to_string(),
         normalized_url: normalize_url(source_url),
@@ -299,6 +307,43 @@ pub fn extract_preview(source_url: &str, body: &str) -> Preview {
         rule_count: parsed_list.rules.len(),
         is_already_subscribed: false,
         existing_subscription: String::new(),
+    }
+}
+
+pub fn detect_format_from_rules(
+    rules: &[crate::filter::ParsedRule],
+    raw_body: &str,
+) -> &'static str {
+    let mut adblock = 0usize;
+    let mut hosts = 0usize;
+    let mut plain = 0usize;
+    for rule in rules {
+        match rule.source {
+            "adblock" => adblock += 1,
+            "hosts" => hosts += 1,
+            "plain" => plain += 1,
+            _ => {}
+        }
+    }
+    if adblock == 0 && hosts == 0 && plain == 0 {
+        let mut lines = raw_body.lines().take(200);
+        if lines.any(|l| {
+            let t = l.trim_start();
+            t.starts_with("[Adblock") || t.starts_with("||") || t.starts_with("@@||")
+        }) {
+            return "adblock";
+        }
+        return "auto";
+    }
+    let total = adblock + hosts + plain;
+    if adblock * 2 >= total {
+        "adblock"
+    } else if hosts * 2 >= total {
+        "hosts"
+    } else if plain * 2 >= total {
+        "domains"
+    } else {
+        "auto"
     }
 }
 
@@ -340,6 +385,25 @@ mod tests {
         assert_eq!(preview.detected_name, "My List");
         assert_eq!(preview.rule_count, 1);
         assert_eq!(preview.format, "hosts");
+    }
+
+    #[test]
+    fn detects_adblock_and_127_hosts_formats() {
+        let adblock =
+            "[Adblock Plus]\n! Title: HaGeZi Test\n||telemetry.example.com^\n||ads.example.org^\n";
+        let p_ab = extract_preview("https://cdn.example/ultimate.txt", adblock);
+        assert_eq!(p_ab.format, "adblock");
+        assert_eq!(p_ab.rule_count, 2);
+
+        let hosts_127 = "127.0.0.1 tracker.example.com\n127.0.0.1 ads.example.net\n";
+        let p_h = extract_preview("https://example.com/hosts", hosts_127);
+        assert_eq!(p_h.format, "hosts");
+        assert_eq!(p_h.rule_count, 2);
+
+        let domains = "ads.example.com\ntracker.example.org\n";
+        let p_d = extract_preview("https://example.com/domains.txt", domains);
+        assert_eq!(p_d.format, "domains");
+        assert_eq!(p_d.rule_count, 2);
     }
 
     #[test]

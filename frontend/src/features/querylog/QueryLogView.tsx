@@ -113,8 +113,8 @@ export function QueryLogView({
     setError(null);
     setNotice(null);
     try {
-      await ipc.addCustomRule(targetDomain, action, 'Added from query log');
-      setNotice(`${targetDomain} added to ${action.toLowerCase()} rules.`);
+      await ipc.upsertCustomRule(targetDomain, action, 'From query log');
+      setNotice(`${targetDomain} set to ${action.toLowerCase()}.`);
       onRulesChanged();
     } catch (err) {
       setError(errorMessage(err));

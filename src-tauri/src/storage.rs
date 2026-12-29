@@ -89,6 +89,7 @@ pub struct SubscriptionPatch<'a> {
     pub last_modified: Option<&'a str>,
     pub checksum: Option<&'a str>,
     pub rule_count: Option<i64>,
+    pub format: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -396,6 +397,61 @@ impl Store {
         Ok(rule)
     }
 
+    pub fn upsert_rule(
+        &self,
+        domain: &str,
+        action: &str,
+        notes: &str,
+    ) -> Result<(CustomRule, bool), String> {
+        let domain = crate::util::validate_domain(domain)?;
+        let action = normalize_action(action)?;
+        let existing = self
+            .conn
+            .query_row(
+                "SELECT id, created_at FROM custom_rules WHERE domain = ?1",
+                params![domain],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((id, created_at)) = existing {
+            let trimmed_notes = notes.trim().to_string();
+            self.conn
+                .execute(
+                    "UPDATE custom_rules SET action = ?2, notes = ?3, enabled = 1 WHERE id = ?1",
+                    params![id, action, trimmed_notes],
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok((
+                CustomRule {
+                    id,
+                    domain,
+                    action,
+                    enabled: true,
+                    created_at,
+                    notes: trimmed_notes,
+                },
+                true,
+            ));
+        }
+        let seq = NEXT_RULE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rule = CustomRule {
+            id: format!("rule-{}-{seq}", crate::util::unix_now_millis()),
+            domain,
+            action,
+            enabled: true,
+            created_at: now_rfc3339(),
+            notes: notes.trim().to_string(),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO custom_rules (id, domain, action, enabled, created_at, notes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![rule.id, rule.domain, rule.action, rule.enabled as i64, rule.created_at, rule.notes],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok((rule, false))
+    }
+
     pub fn update_rule(
         &self,
         id: &str,
@@ -631,6 +687,38 @@ impl Store {
                     params![id, rule_count],
                 )
                 .map_err(|e| e.to_string())?;
+        }
+        if let Some(format) = patch.format {
+            self.conn
+                .execute(
+                    "UPDATE filter_subscriptions SET format = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, format, now_rfc3339()],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn update_subscription_meta(&self, sub: &Subscription) -> Result<(), String> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE filter_subscriptions
+                 SET name = ?2, source_url = ?3, format = ?4, category = ?5, description = ?6, updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    sub.id,
+                    sub.name,
+                    sub.source_url,
+                    sub.format,
+                    sub.category,
+                    sub.description,
+                    now_rfc3339()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Filter list not found.".into());
         }
         Ok(())
     }
@@ -954,6 +1042,12 @@ mod tests {
         assert!(store
             .insert_rule("ads.example.com", "block", "dup")
             .is_err());
+        let (updated, existed) = store
+            .upsert_rule("ads.example.com", "allow", "override")
+            .unwrap();
+        assert!(existed);
+        assert_eq!(updated.action, "ALLOW");
+        assert!(updated.enabled);
         assert_eq!(store.rules().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

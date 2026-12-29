@@ -100,8 +100,8 @@ export function DashboardView({
     setRuleNotice(null);
     setRuleError(null);
     try {
-      await ipc.addCustomRule(targetDomain, action, 'From home feed');
-      setRuleNotice(`${targetDomain} saved as ${action.toLowerCase()}.`);
+      await ipc.upsertCustomRule(targetDomain, action, 'From home feed');
+      setRuleNotice(`${targetDomain} set to ${action.toLowerCase()}.`);
       onRulesChanged();
     } catch (err) {
       setRuleError(errorMessage(err));

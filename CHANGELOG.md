@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-29
+
+### Fixed
+- Fixed Adblock (`||domain^`) and `127.0.0.1` hosts format auto-detection in `catalog::extract_preview()` (resolved HaGeZi `ultimate.txt` failing with 0 usable domains).
+- Added self-healing `Format::Auto` fallback and in-memory status syncing in `download_subscription()` so failed or stale format states recover automatically.
+- Replaced dead catalog URLs (`oisd-basic` 404 -> `oisd-small` `https://small.oisd.nl/`, `urlhaus` 410 -> `https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-hosts.txt`), corrected `abpvn` format from `adblock` to `hosts`, and added `HaGeZi Multi Normal`.
+- Reconciled stale `system_dns_integrated` on startup against live Windows adapter DNS settings.
+- Preserved `enabled` state when importing custom rules from JSON backups.
+
+### Changed
+- Added 5-minute preview caching so `Inspect` followed by `Add & fetch` indexes immediately without downloading large lists twice.
+- Added full Filter List CRUD (`update_filter_subscription`, inline Edit, search box, Retry failed) and Custom Rule/Rewrite inline Edit plus `upsert_custom_rule` for quick Block/Allow overrides.
+- Borrowed domain/source slices straight from `sub_cache` in `rebuild_index()` to eliminate cloning hundreds of thousands of strings on rule toggles.
+- Added `src-tauri/tests/live_catalog.rs` verifying all 10 curated lists plus HaGeZi `ultimate.txt` end-to-end.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added

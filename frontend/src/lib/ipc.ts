@@ -8,6 +8,7 @@ import type {
   DiagnosticCheck,
   FilterList,
   FilterPreview,
+  FilterUpdateInput,
   HistoryBucket,
   ImportSummary,
   LiveEvent,
@@ -82,6 +83,8 @@ export const ipc = {
       category,
       description,
     }),
+  updateFilterSubscription: (input: FilterUpdateInput) =>
+    invoke<FilterList[]>('update_filter_subscription', { input }),
   previewFilterUrl: (url: string) => invoke<FilterPreview>('preview_filter_url', { url }),
   getSchedulerStatus: () => invoke<SchedulerStatus>('get_scheduler_status'),
   setFilterUpdateInterval: (hours: number) =>
@@ -90,6 +93,8 @@ export const ipc = {
   getCustomRules: () => invoke<CustomRule[]>('get_custom_rules'),
   addCustomRule: (domain: string, action: string, notes: string) =>
     invoke<CustomRule>('add_custom_rule', { domain, action, notes }),
+  upsertCustomRule: (domain: string, action: string, notes: string) =>
+    invoke<CustomRule>('upsert_custom_rule', { domain, action, notes }),
   updateCustomRule: (id: string, action: string, notes: string, enabled: boolean) =>
     invoke<void>('update_custom_rule', { id, action, notes, enabled }),
   toggleCustomRule: (id: string, enabled: boolean) =>

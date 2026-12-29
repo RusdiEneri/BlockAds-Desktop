@@ -29,6 +29,25 @@ struct CachedSubRules {
     rules: Vec<(String, Action)>,
 }
 
+struct CachedPreview {
+    normalized_url: String,
+    body: String,
+    etag: String,
+    last_modified: String,
+    stored_at: Instant,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterUpdateInput {
+    pub id: String,
+    pub name: String,
+    pub source_url: String,
+    pub format: String,
+    pub category: String,
+    pub description: String,
+}
+
 pub struct AppState {
     core: RwLock<Core>,
     engine: Arc<Resolver>,
@@ -36,6 +55,7 @@ pub struct AppState {
     feed: Arc<Mutex<VecDeque<LiveEvent>>>,
     log_queue: Arc<Mutex<Vec<LogEntry>>>,
     sub_cache: Mutex<HashMap<String, CachedSubRules>>,
+    preview_cache: Mutex<Option<CachedPreview>>,
     armed: AtomicBool,
     last_error: RwLock<Option<String>>,
     started_at: Instant,
@@ -238,7 +258,22 @@ impl AppState {
     fn bootstrap(app: &AppHandle) -> Result<Self, String> {
         let data_dir = platform::data_dir();
         let store = Store::open(&data_dir)?;
-        let settings = store.settings()?;
+        let mut settings = store.settings()?;
+        // Reconcile stale system_dns_integrated if Windows adapters no longer point to loopback.
+        if settings.system_dns_integrated {
+            let still_routed = platform::adapter_dns_servers()
+                .map(|adapters| {
+                    !adapters.is_empty()
+                        && adapters.iter().all(|(_, servers)| {
+                            !servers.is_empty() && servers.iter().all(|s| s == "127.0.0.1")
+                        })
+                })
+                .unwrap_or(false);
+            if !still_routed {
+                settings.system_dns_integrated = false;
+                let _ = store.save_settings(&settings);
+            }
+        }
         let engine = Arc::new(Resolver::new(settings.cache_size.max(64) as usize));
         engine.set_cache_enabled(settings.cache_enabled);
 
@@ -261,6 +296,7 @@ impl AppState {
             feed: Arc::new(Mutex::new(VecDeque::with_capacity(200))),
             log_queue: Arc::new(Mutex::new(Vec::new())),
             sub_cache: Mutex::new(HashMap::new()),
+            preview_cache: Mutex::new(None),
             armed: AtomicBool::new(false),
             last_error: RwLock::new(None),
             started_at: Instant::now(),
@@ -367,20 +403,6 @@ impl AppState {
             let core = self.core.read();
             (core.custom_rules.clone(), core.subscriptions.clone())
         };
-        let mut collected: Vec<(String, Action, String)> = Vec::new();
-        for rule in custom_rules.iter().filter(|r| r.enabled) {
-            let action = if rule.action.eq_ignore_ascii_case("ALLOW") {
-                Action::Allow
-            } else {
-                Action::Block
-            };
-            collected.push((
-                util::canonical_domain(&rule.domain),
-                action,
-                "custom".to_string(),
-            ));
-        }
-
         let mut cache = self.sub_cache.lock();
         let active_ids: std::collections::HashSet<&str> = subscriptions
             .iter()
@@ -399,10 +421,16 @@ impl AppState {
                 let Some(content) = snapshot else {
                     continue;
                 };
-                let parsed = crate::filter::parse_filter_list(
-                    std::io::Cursor::new(content),
+                let mut parsed = crate::filter::parse_filter_list(
+                    std::io::Cursor::new(&content),
                     Format::parse(&sub.format),
                 );
+                if parsed.rules.is_empty() && !sub.format.eq_ignore_ascii_case("auto") {
+                    parsed = crate::filter::parse_filter_list(
+                        std::io::Cursor::new(&content),
+                        Format::Auto,
+                    );
+                }
                 let rules = parsed
                     .rules
                     .into_iter()
@@ -416,19 +444,38 @@ impl AppState {
                     },
                 );
             }
+        }
+
+        // Borrow domain/source slices straight from custom_rules and sub_cache to avoid
+        // cloning hundreds of thousands of Strings on every rule toggle.
+        let custom_canonical: Vec<(String, Action)> = custom_rules
+            .iter()
+            .filter(|r| r.enabled)
+            .map(|rule| {
+                let action = if rule.action.eq_ignore_ascii_case("ALLOW") {
+                    Action::Allow
+                } else {
+                    Action::Block
+                };
+                (util::canonical_domain(&rule.domain), action)
+            })
+            .collect();
+
+        let mut refs: Vec<(&str, Action, &str)> = Vec::new();
+        for (domain, action) in &custom_canonical {
+            refs.push((domain.as_str(), *action, "custom"));
+        }
+        for sub in subscriptions.iter().filter(|s| s.enabled) {
             if let Some(cached) = cache.get(&sub.id) {
+                refs.reserve(cached.rules.len());
+                let source = sub.name.as_str();
                 for (domain, action) in &cached.rules {
-                    collected.push((domain.clone(), *action, sub.name.clone()));
+                    refs.push((domain.as_str(), *action, source));
                 }
             }
         }
+        let matcher = Matcher::from_rules(refs);
         drop(cache);
-
-        let matcher = Matcher::from_rules(
-            collected
-                .iter()
-                .map(|(domain, action, source)| (domain.as_str(), *action, source.as_str())),
-        );
         self.engine.set_matcher(matcher);
         Ok(())
     }
@@ -595,6 +642,45 @@ fn safe_search_rows(state: &AppState) -> Vec<SafeSearchRow> {
         .collect()
 }
 
+fn sort_subscriptions(subs: &mut [Subscription]) {
+    subs.sort_by(|a, b| b.starred.cmp(&a.starred).then_with(|| a.name.cmp(&b.name)));
+}
+
+fn sync_sub_error(state: &AppState, id: &str, message: &str) {
+    let _ = state.db.lock().update_subscription_state(
+        id,
+        storage::SubscriptionPatch {
+            status: Some("error"),
+            error: Some(message),
+            ..Default::default()
+        },
+    );
+    let now = util::now_rfc3339();
+    let mut core = state.core.write();
+    for sub in core.subscriptions.iter_mut() {
+        if sub.id == id {
+            sub.last_status = "error".into();
+            sub.last_error = message.to_string();
+            sub.last_attempt_at = now.clone();
+        }
+    }
+}
+
+fn take_cached_preview(state: &AppState, normalized_url: &str) -> Option<(String, String, String)> {
+    let mut slot = state.preview_cache.lock();
+    let matches = slot
+        .as_ref()
+        .map(|p| {
+            p.normalized_url == normalized_url && p.stored_at.elapsed() < Duration::from_secs(300)
+        })
+        .unwrap_or(false);
+    if matches {
+        slot.take().map(|p| (p.body, p.etag, p.last_modified))
+    } else {
+        None
+    }
+}
+
 fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, String> {
     let subscription = state
         .core
@@ -605,60 +691,73 @@ fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, Str
         .cloned()
         .ok_or_else(|| "Filter list not found.".to_string())?;
 
-    let outcome = upstream::fetch_https_limited(
-        &subscription.source_url,
-        Some(&subscription.etag),
-        Some(&subscription.last_modified),
-        Duration::from_secs(30),
-    );
-    let (body, etag, last_modified) = match outcome {
-        Ok(FetchOutcome::NotModified) => {
-            state.db.lock().update_subscription_state(
-                id,
-                storage::SubscriptionPatch {
-                    status: Some("ok"),
-                    ..Default::default()
-                },
-            )?;
-            return Ok(UpdateResult {
-                subscription_id: id.to_string(),
-                status: "unchanged".into(),
-                rule_count: subscription.rule_count,
-                message: "The server reported no changes.".into(),
-            });
-        }
-        Ok(FetchOutcome::Body {
-            body,
-            etag,
-            last_modified,
-        }) => (body, etag, last_modified),
-        Err(message) => {
-            let _ = state.db.lock().update_subscription_state(
-                id,
-                storage::SubscriptionPatch {
-                    status: Some("error"),
-                    error: Some(&message),
-                    ..Default::default()
-                },
-            );
-            return Err(message);
+    let normalized = catalog::normalize_url(&subscription.source_url);
+    let (body, etag, last_modified) = if let Some(cached) = take_cached_preview(state, &normalized)
+    {
+        cached
+    } else {
+        let outcome = upstream::fetch_https_limited(
+            &subscription.source_url,
+            Some(&subscription.etag),
+            Some(&subscription.last_modified),
+            Duration::from_secs(30),
+        );
+        match outcome {
+            Ok(FetchOutcome::NotModified) => {
+                state.db.lock().update_subscription_state(
+                    id,
+                    storage::SubscriptionPatch {
+                        status: Some("ok"),
+                        error: Some(""),
+                        ..Default::default()
+                    },
+                )?;
+                let now = util::now_rfc3339();
+                let mut core = state.core.write();
+                for sub in core.subscriptions.iter_mut() {
+                    if sub.id == id {
+                        sub.last_status = "ok".into();
+                        sub.last_error.clear();
+                        sub.last_attempt_at = now.clone();
+                        sub.last_success_at = now.clone();
+                    }
+                }
+                return Ok(UpdateResult {
+                    subscription_id: id.to_string(),
+                    status: "unchanged".into(),
+                    rule_count: subscription.rule_count,
+                    message: "The server reported no changes.".into(),
+                });
+            }
+            Ok(FetchOutcome::Body {
+                body,
+                etag,
+                last_modified,
+            }) => (body, etag, last_modified),
+            Err(message) => {
+                sync_sub_error(state, id, &message);
+                return Err(message);
+            }
         }
     };
 
-    let parsed = crate::filter::parse_filter_list(
-        std::io::Cursor::new(&body),
-        Format::parse(&subscription.format),
-    );
+    let configured_format = Format::parse(&subscription.format);
+    let mut parsed =
+        crate::filter::parse_filter_list(std::io::Cursor::new(&body), configured_format);
+    let mut effective_format = subscription.format.clone();
+    // Self-heal subscriptions stored with an incorrect format (e.g. adblock marked as domains).
+    if parsed.rules.is_empty() && configured_format != Format::Auto {
+        let retry = crate::filter::parse_filter_list(std::io::Cursor::new(&body), Format::Auto);
+        if !retry.rules.is_empty() {
+            effective_format = catalog::detect_format_from_rules(&retry.rules, &body).to_string();
+            parsed = retry;
+        }
+    } else if configured_format == Format::Auto && !parsed.rules.is_empty() {
+        effective_format = catalog::detect_format_from_rules(&parsed.rules, &body).to_string();
+    }
     if parsed.rules.is_empty() {
         let message = "The downloaded list contained no usable domains.".to_string();
-        state.db.lock().update_subscription_state(
-            id,
-            storage::SubscriptionPatch {
-                status: Some("error"),
-                error: Some(&message),
-                ..Default::default()
-            },
-        )?;
+        sync_sub_error(state, id, &message);
         return Err(message);
     }
     let checksum = upstream::sha256_hex(body.as_bytes());
@@ -680,6 +779,7 @@ fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, Str
                 last_modified: Some(&last_modified),
                 checksum: Some(&checksum),
                 rule_count: Some(rule_count),
+                format: Some(&effective_format),
                 ..Default::default()
             },
         )?;
@@ -702,6 +802,7 @@ fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, Str
                 sub.last_modified = last_modified.clone();
                 sub.content_checksum = checksum.clone();
                 sub.rule_count = rule_count;
+                sub.format = effective_format.clone();
                 sub.last_success_at = now.clone();
                 sub.last_attempt_at = now.clone();
             }
@@ -712,7 +813,7 @@ fn download_subscription(state: &AppState, id: &str) -> Result<UpdateResult, Str
         subscription_id: id.to_string(),
         status: "updated".into(),
         rule_count,
-        message: format!("{rule_count} domains indexed."),
+        message: format!("{rule_count} domains indexed ({effective_format})."),
     })
 }
 
@@ -1096,9 +1197,9 @@ pub fn add_filter_subscription(
         source_url: normalized,
         enabled: true,
         format: if format.trim().is_empty() {
-            "hosts".into()
+            "auto".into()
         } else {
-            format
+            format.trim().to_ascii_lowercase()
         },
         etag: String::new(),
         last_modified: String::new(),
@@ -1117,8 +1218,79 @@ pub fn add_filter_subscription(
         starred: false,
     };
     state.db.lock().insert_subscription(&subscription)?;
-    state.core.write().subscriptions.push(subscription.clone());
+    {
+        let mut core = state.core.write();
+        core.subscriptions.push(subscription.clone());
+        sort_subscriptions(&mut core.subscriptions);
+    }
     Ok(FilterList::from(&subscription))
+}
+
+#[tauri::command]
+pub fn update_filter_subscription(
+    state: State<'_, Arc<AppState>>,
+    input: FilterUpdateInput,
+) -> Result<Vec<FilterList>, String> {
+    let normalized = catalog::normalize_url(&input.source_url);
+    let parsed = url::Url::parse(&normalized).map_err(|e| format!("Invalid URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Filter lists must be fetched over https.".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Filter URLs must not contain embedded credentials.".into());
+    }
+    let allowed_format = match input.format.trim().to_ascii_lowercase().as_str() {
+        "auto" | "hosts" | "domains" | "plain" | "adblock" => {
+            let f = input.format.trim().to_ascii_lowercase();
+            if f == "plain" {
+                "domains".to_string()
+            } else {
+                f
+            }
+        }
+        _ => "auto".to_string(),
+    };
+    let clean_name = if input.name.trim().is_empty() {
+        parsed.host_str().unwrap_or("Custom filter").to_string()
+    } else {
+        catalog::sanitize(&input.name, 80)
+    };
+    let clean_category = if input.category.trim().is_empty() {
+        "Custom".to_string()
+    } else {
+        catalog::sanitize(&input.category, 40)
+    };
+    let clean_description = catalog::sanitize(&input.description, 220);
+
+    let (updated, url_or_fmt_changed) = {
+        let mut core = state.core.write();
+        if core
+            .subscriptions
+            .iter()
+            .any(|s| s.id != input.id && catalog::normalize_url(&s.source_url) == normalized)
+        {
+            return Err("Another subscription already uses that URL.".into());
+        }
+        let Some(sub) = core.subscriptions.iter_mut().find(|s| s.id == input.id) else {
+            return Err("Filter list not found.".into());
+        };
+        let changed = catalog::normalize_url(&sub.source_url) != normalized
+            || !sub.format.eq_ignore_ascii_case(&allowed_format);
+        sub.name = clean_name;
+        sub.source_url = normalized;
+        sub.format = allowed_format;
+        sub.category = clean_category;
+        sub.description = clean_description;
+        let cloned = sub.clone();
+        sort_subscriptions(&mut core.subscriptions);
+        (cloned, changed)
+    };
+    state.db.lock().update_subscription_meta(&updated)?;
+    if url_or_fmt_changed {
+        state.sub_cache.lock().remove(&updated.id);
+        state.rebuild_index()?;
+    }
+    Ok(get_filter_lists(state))
 }
 
 #[tauri::command]
@@ -1131,10 +1303,22 @@ pub async fn preview_filter_url(
         let normalized = catalog::normalize_url(&url);
         let outcome =
             upstream::fetch_https_limited(&normalized, None, None, Duration::from_secs(20))?;
-        let FetchOutcome::Body { body, .. } = outcome else {
+        let FetchOutcome::Body {
+            body,
+            etag,
+            last_modified,
+        } = outcome
+        else {
             return Err("The server returned no content.".into());
         };
         let mut preview = catalog::extract_preview(&normalized, &body);
+        *state.preview_cache.lock() = Some(CachedPreview {
+            normalized_url: normalized.clone(),
+            body,
+            etag,
+            last_modified,
+            stored_at: Instant::now(),
+        });
         if let Some(existing) = state
             .core
             .read()
@@ -1165,6 +1349,30 @@ pub fn add_custom_rule(
 ) -> Result<CustomRule, String> {
     let rule = state.db.lock().insert_rule(&domain, &action, &notes)?;
     state.core.write().custom_rules.insert(0, rule.clone());
+    state.rebuild_index()?;
+    Ok(rule)
+}
+
+#[tauri::command]
+pub fn upsert_custom_rule(
+    state: State<'_, Arc<AppState>>,
+    domain: String,
+    action: String,
+    notes: String,
+) -> Result<CustomRule, String> {
+    let (rule, existed) = state.db.lock().upsert_rule(&domain, &action, &notes)?;
+    {
+        let mut core = state.core.write();
+        if existed {
+            if let Some(slot) = core.custom_rules.iter_mut().find(|r| r.id == rule.id) {
+                *slot = rule.clone();
+            } else {
+                core.custom_rules.insert(0, rule.clone());
+            }
+        } else {
+            core.custom_rules.insert(0, rule.clone());
+        }
+    }
     state.rebuild_index()?;
     Ok(rule)
 }
@@ -1365,12 +1573,15 @@ pub async fn import_backup(
         let mut subs_added = 0usize;
 
         for rule in payload.custom_rules {
-            if state
-                .db
-                .lock()
-                .insert_rule(&rule.domain, &rule.action, &rule.notes)
-                .is_ok()
+            if let Ok((saved, _)) =
+                state
+                    .db
+                    .lock()
+                    .upsert_rule(&rule.domain, &rule.action, &rule.notes)
             {
+                if !rule.enabled {
+                    let _ = state.db.lock().set_rule_enabled(&saved.id, false);
+                }
                 rules_added += 1;
             }
         }
@@ -1805,11 +2016,13 @@ pub fn run() {
             refresh_filter,
             refresh_all_filters,
             add_filter_subscription,
+            update_filter_subscription,
             preview_filter_url,
             get_scheduler_status,
             set_filter_update_interval,
             get_custom_rules,
             add_custom_rule,
+            upsert_custom_rule,
             update_custom_rule,
             toggle_custom_rule,
             delete_custom_rule,

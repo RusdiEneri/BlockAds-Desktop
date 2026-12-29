@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Pencil } from 'lucide-react';
 import { NeoCard } from '../../components/NeoCard';
 import { NeoBadge } from '../../components/NeoBadge';
 import { NeoButton } from '../../components/NeoButton';
@@ -22,6 +23,11 @@ export function CustomRulesView({ rules, rewrites, onChanged, dict }: CustomRule
   const [domain, setDomain] = useState('');
   const [action, setAction] = useState('BLOCK');
   const [notes, setNotes] = useState('');
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
+  const [editAction, setEditAction] = useState('BLOCK');
+  const [editNotes, setEditNotes] = useState('');
+  const [editEnabled, setEditEnabled] = useState(true);
+
   const [rwDomain, setRwDomain] = useState('');
   const [rwType, setRwType] = useState('A');
   const [rwTarget, setRwTarget] = useState('');
@@ -39,6 +45,22 @@ export function CustomRulesView({ rules, rewrites, onChanged, dict }: CustomRule
       setNotice(`${domain.toLowerCase()} saved as ${action.toLowerCase()}.`);
       setDomain('');
       setNotes('');
+      onChanged();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveRuleEdit(rule: CustomRule) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await ipc.updateCustomRule(rule.id, editAction, editNotes, editEnabled);
+      setNotice(`${rule.domain} updated to ${editAction.toLowerCase()}.`);
+      setEditingRuleId(null);
       onChanged();
     } catch (err) {
       setError(errorMessage(err));
@@ -99,11 +121,15 @@ export function CustomRulesView({ rules, rewrites, onChanged, dict }: CustomRule
         </p>
       ) : null}
 
-      <div role="tablist" aria-label="Rule type" className="flex gap-1 border-b border-[var(--color-border)]">
+      <div
+        role="tablist"
+        aria-label="Rule type"
+        className="flex gap-1 border-b border-[var(--color-border)]"
+      >
         {(
           [
-            { id: 'rules', label: `Allow and block`, count: rules.length },
-            { id: 'rewrites', label: `DNS rewrites`, count: rewrites.length },
+            { id: 'rules', label: 'Allow and block', count: rules.length },
+            { id: 'rewrites', label: 'DNS rewrites', count: rewrites.length },
           ] as const
         ).map((value) => {
           const active = tab === value.id;
@@ -200,66 +226,126 @@ export function CustomRulesView({ rules, rewrites, onChanged, dict }: CustomRule
             </form>
           </NeoCard>
 
-          <NeoCard
-            title={dict.navRules}
-            subtitle={`${rules.length} custom entries`}
-            noPadding
-          >
+          <NeoCard title={dict.navRules} subtitle={`${rules.length} custom entries`} noPadding>
             {rules.length === 0 ? (
               <p className="px-5 py-12 text-center text-[13px] leading-5 text-[var(--color-on-surface-variant)]">
                 No custom rules yet. Add a domain on the left to override a filter list.
               </p>
             ) : (
               <ul className="max-h-[540px] divide-y divide-[var(--color-border)] overflow-y-auto">
-                {rules.map((rule) => (
-                  <li
-                    key={rule.id}
-                    className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 transition-colors hover:bg-[var(--color-surface-elevated)]"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <NeoBadge tone={rule.action === 'BLOCK' ? 'blocked' : 'active'}>
-                          {rule.action}
-                        </NeoBadge>
-                        <span
-                          className="mono-data truncate text-[13px] font-medium text-[var(--color-on-surface)]"
-                          title={rule.domain}
+                {rules.map((rule) => {
+                  const isEditing = editingRuleId === rule.id;
+                  return (
+                    <li
+                      key={rule.id}
+                      className="px-5 py-3 transition-colors hover:bg-[var(--color-surface-elevated)]"
+                    >
+                      {isEditing ? (
+                        <form
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            void saveRuleEdit(rule);
+                          }}
+                          className="flex flex-col gap-2.5"
                         >
-                          {rule.domain}
-                        </span>
-                      </div>
-                      {rule.notes ? (
-                        <p className="mt-1 text-[11.5px] text-[var(--color-on-surface-variant)]">
-                          {rule.notes}
-                        </p>
-                      ) : null}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-3">
-                      <ToggleSwitch
-                        checked={rule.enabled}
-                        label={`Toggle rule ${rule.domain}`}
-                        onChange={(checked) =>
-                          void mutate(
-                            () => ipc.toggleCustomRule(rule.id, checked),
-                            `${rule.domain} ${checked ? 'enabled' : 'disabled'}.`
-                          )
-                        }
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void mutate(
-                            () => ipc.deleteCustomRule(rule.id),
-                            `${rule.domain} removed.`
-                          )
-                        }
-                        className="text-[12px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-danger)]"
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </li>
-                ))}
+                          <p className="mono-data text-[13px] font-semibold text-[var(--color-on-surface)]">
+                            {rule.domain}
+                          </p>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-[150px_1fr]">
+                            <select
+                              aria-label="Rule action"
+                              value={editAction}
+                              onChange={(event) => setEditAction(event.target.value)}
+                              className={FIELD}
+                            >
+                              <option value="BLOCK">BLOCK</option>
+                              <option value="ALLOW">ALLOW</option>
+                            </select>
+                            <input
+                              aria-label="Rule note"
+                              value={editNotes}
+                              onChange={(event) => setEditNotes(event.target.value)}
+                              placeholder="Note (optional)"
+                              className={FIELD}
+                            />
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <NeoButton type="submit" size="sm" disabled={busy}>
+                              Save
+                            </NeoButton>
+                            <NeoButton
+                              size="sm"
+                              variant="text"
+                              disabled={busy}
+                              onClick={() => setEditingRuleId(null)}
+                            >
+                              Cancel
+                            </NeoButton>
+                          </div>
+                        </form>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <NeoBadge tone={rule.action === 'BLOCK' ? 'blocked' : 'active'}>
+                                {rule.action}
+                              </NeoBadge>
+                              <span
+                                className="mono-data truncate text-[13px] font-medium text-[var(--color-on-surface)]"
+                                title={rule.domain}
+                              >
+                                {rule.domain}
+                              </span>
+                            </div>
+                            {rule.notes ? (
+                              <p className="mt-1 text-[11.5px] text-[var(--color-on-surface-variant)]">
+                                {rule.notes}
+                              </p>
+                            ) : null}
+                          </div>
+                          <div className="flex shrink-0 items-center gap-3">
+                            <ToggleSwitch
+                              checked={rule.enabled}
+                              label={`Toggle rule ${rule.domain}`}
+                              onChange={(checked) =>
+                                void mutate(
+                                  () => ipc.toggleCustomRule(rule.id, checked),
+                                  `${rule.domain} ${checked ? 'enabled' : 'disabled'}.`
+                                )
+                              }
+                            />
+                            <button
+                              type="button"
+                              aria-label={`Edit rule ${rule.domain}`}
+                              onClick={() => {
+                                setEditingRuleId(rule.id);
+                                setEditAction(rule.action);
+                                setEditNotes(rule.notes);
+                                setEditEnabled(rule.enabled);
+                              }}
+                              className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)]"
+                            >
+                              <Pencil aria-hidden="true" className="h-3 w-3" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void mutate(
+                                  () => ipc.deleteCustomRule(rule.id),
+                                  `${rule.domain} removed.`
+                                )
+                              }
+                              className="text-[12px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-danger)]"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </NeoCard>
@@ -267,7 +353,7 @@ export function CustomRulesView({ rules, rewrites, onChanged, dict }: CustomRule
       ) : (
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-[0.75fr_1.4fr]">
           <NeoCard
-            title="New rewrite"
+            title="Save rewrite"
             subtitle="Answers before SafeSearch, blocklists, and cache"
           >
             <form onSubmit={(event) => void submitRewrite(event)} className="flex flex-col gap-3.5">
@@ -353,18 +439,32 @@ export function CustomRulesView({ rules, rewrites, onChanged, dict }: CustomRule
                         {rule.target}
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void mutate(
-                          () => ipc.deleteRewrite(rule.domain, rule.type),
-                          `${rule.domain} rewrite removed.`
-                        )
-                      }
-                      className="text-[12px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-danger)]"
-                    >
-                      Remove
-                    </button>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRwDomain(rule.domain);
+                          setRwType(rule.type);
+                          setRwTarget(rule.target);
+                        }}
+                        className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)]"
+                      >
+                        <Pencil aria-hidden="true" className="h-3 w-3" />
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void mutate(
+                            () => ipc.deleteRewrite(rule.domain, rule.type),
+                            `${rule.domain} rewrite removed.`
+                          )
+                        }
+                        className="text-[12px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-danger)]"
+                      >
+                        Remove
+                      </button>
+                    </div>
                   </li>
                 ))}
               </ul>

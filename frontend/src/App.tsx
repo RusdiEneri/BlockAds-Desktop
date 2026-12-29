@@ -251,7 +251,7 @@ export function App() {
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--color-bg)] text-[var(--color-on-surface)]">
       {showSplash ? (
         <SplashScreen
-          version={appInfo?.version ?? '0.6.0'}
+          version={appInfo?.version ?? '0.6.1'}
           isReady={!booting && !bootError}
           error={bootError}
           onRetry={boot}
@@ -262,7 +262,7 @@ export function App() {
       <Sidebar
         currentTab={tab}
         onSelectTab={setTab}
-        appVersion={appInfo ? `v${appInfo.version}` : 'v0.6.0'}
+        appVersion={appInfo ? `v${appInfo.version}` : 'v0.6.1'}
         isProtected={status?.systemDns ?? false}
         listenAddr={status?.running ? status.listenAddr : undefined}
         breakerOpen={telemetry?.breakerOpen ?? false}
