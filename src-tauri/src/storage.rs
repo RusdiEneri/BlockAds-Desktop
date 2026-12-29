@@ -12,8 +12,12 @@ use crate::util::{canonical_domain, now_rfc3339};
 static NEXT_RULE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 const DB_FILE: &str = "blockads.db";
-const LOG_RETENTION: i64 = 20_000;
-const LOG_PRUNE_SLACK: i64 = 500;
+const LOG_RETENTION: i64 = 50_000;
+const LOG_PRUNE_SLACK: i64 = 1_000;
+
+fn default_update_interval_hours() -> i64 {
+    24
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +28,8 @@ pub struct Settings {
     pub cache_size: i64,
     pub auto_start: bool,
     pub system_dns_integrated: bool,
+    #[serde(default = "default_update_interval_hours")]
+    pub filter_update_interval_hours: i64,
 }
 
 impl Default for Settings {
@@ -35,6 +41,7 @@ impl Default for Settings {
             cache_size: 4096,
             auto_start: false,
             system_dns_integrated: false,
+            filter_update_interval_hours: 24,
         }
     }
 }
@@ -68,11 +75,14 @@ pub struct Subscription {
     pub rule_count: i64,
     pub description: String,
     pub category: String,
+    #[serde(default)]
+    pub starred: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct SubscriptionPatch<'a> {
     pub enabled: Option<bool>,
+    pub starred: Option<bool>,
     pub status: Option<&'a str>,
     pub error: Option<&'a str>,
     pub etag: Option<&'a str>,
@@ -233,14 +243,52 @@ impl Store {
                 params![now_rfc3339()],
             )
             .map_err(|e| e.to_string())?;
+        if !self.has_column("app_settings", "filter_update_interval_hours")? {
+            self.conn
+                .execute(
+                    "ALTER TABLE app_settings ADD COLUMN filter_update_interval_hours INTEGER NOT NULL DEFAULT 24",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if !self.has_column("filter_subscriptions", "starred")? {
+            self.conn
+                .execute(
+                    "ALTER TABLE filter_subscriptions ADD COLUMN starred INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (2, 'scheduler_and_stars', ?1)",
+                params![now_rfc3339()],
+            )
+            .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool, String> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| e.to_string())?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        for name in names {
+            if name.map_err(|e| e.to_string())? == column {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn settings(&self) -> Result<Settings, String> {
         let found = self
             .conn
             .query_row(
-                "SELECT upstream_doh_url, bootstrap_dns, cache_enabled, cache_size, auto_start, system_dns_integrated FROM app_settings WHERE id = 1",
+                "SELECT upstream_doh_url, bootstrap_dns, cache_enabled, cache_size, auto_start, system_dns_integrated, filter_update_interval_hours FROM app_settings WHERE id = 1",
                 [],
                 |row| {
                     Ok(Settings {
@@ -250,6 +298,7 @@ impl Store {
                         cache_size: row.get(3)?,
                         auto_start: row.get(4)?,
                         system_dns_integrated: row.get(5)?,
+                        filter_update_interval_hours: row.get(6)?,
                     })
                 },
             )
@@ -261,8 +310,8 @@ impl Store {
     pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO app_settings (id, upstream_doh_url, bootstrap_dns, cache_enabled, cache_size, auto_start, system_dns_integrated, updated_at)
-                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO app_settings (id, upstream_doh_url, bootstrap_dns, cache_enabled, cache_size, auto_start, system_dns_integrated, filter_update_interval_hours, updated_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(id) DO UPDATE SET
                     upstream_doh_url = excluded.upstream_doh_url,
                     bootstrap_dns = excluded.bootstrap_dns,
@@ -270,6 +319,7 @@ impl Store {
                     cache_size = excluded.cache_size,
                     auto_start = excluded.auto_start,
                     system_dns_integrated = excluded.system_dns_integrated,
+                    filter_update_interval_hours = excluded.filter_update_interval_hours,
                     updated_at = excluded.updated_at",
                 params![
                     settings.upstream_doh_url,
@@ -278,6 +328,7 @@ impl Store {
                     settings.cache_size,
                     settings.auto_start as i64,
                     settings.system_dns_integrated as i64,
+                    settings.filter_update_interval_hours,
                     now_rfc3339()
                 ],
             )
@@ -452,7 +503,7 @@ impl Store {
 
     pub fn subscriptions(&self) -> Result<Vec<Subscription>, String> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, source_url, enabled, format, etag, last_modified, last_attempt_at, last_success_at, last_status, last_error, content_checksum, rule_count, description, category FROM filter_subscriptions ORDER BY name ASC",
+            "SELECT id, name, source_url, enabled, format, etag, last_modified, last_attempt_at, last_success_at, last_status, last_error, content_checksum, rule_count, description, category, starred FROM filter_subscriptions ORDER BY starred DESC, name ASC",
         ).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
@@ -472,6 +523,7 @@ impl Store {
                     rule_count: row.get(12)?,
                     description: row.get(13)?,
                     category: row.get(14)?,
+                    starred: row.get(15)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -490,13 +542,13 @@ impl Store {
     pub fn insert_subscription(&self, sub: &Subscription) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO filter_subscriptions (id, name, source_url, enabled, format, etag, last_modified, last_attempt_at, last_success_at, last_status, last_error, content_checksum, rule_count, description, category, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                "INSERT INTO filter_subscriptions (id, name, source_url, enabled, format, etag, last_modified, last_attempt_at, last_success_at, last_status, last_error, content_checksum, rule_count, description, category, starred, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                 params![
                     sub.id, sub.name, sub.source_url, sub.enabled as i64, sub.format,
                     sub.etag, sub.last_modified, sub.last_attempt_at, sub.last_success_at,
                     sub.last_status, sub.last_error, sub.content_checksum, sub.rule_count,
-                    sub.description, sub.category, now_rfc3339()
+                    sub.description, sub.category, sub.starred as i64, now_rfc3339()
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -513,6 +565,14 @@ impl Store {
                 .execute(
                     "UPDATE filter_subscriptions SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
                     params![id, enabled as i64, now_rfc3339()],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(starred) = patch.starred {
+            self.conn
+                .execute(
+                    "UPDATE filter_subscriptions SET starred = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![id, starred as i64, now_rfc3339()],
                 )
                 .map_err(|e| e.to_string())?;
         }
@@ -664,33 +724,47 @@ impl Store {
         &self,
         domain_filter: &str,
         status_filter: &str,
+        query_type_filter: &str,
+        hours_filter: Option<i64>,
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<LogEntry>, i64), String> {
-        // Fixed statement shape; filters turn into "always true" predicates so
-        // the parameter list never changes length.
         let like = format!("%{}%", domain_filter.trim().to_ascii_lowercase());
         let status = if status_filter.trim().is_empty() {
             "ALL".to_string()
         } else {
             status_filter.trim().to_ascii_uppercase()
         };
-        let where_clause = "WHERE (?1 = '%%' OR domain LIKE ?1) AND (?2 = 'ALL' OR status = ?2)";
+        let qtype = if query_type_filter.trim().is_empty() {
+            "ALL".to_string()
+        } else {
+            query_type_filter.trim().to_ascii_uppercase()
+        };
+        let since = hours_filter
+            .filter(|h| *h > 0)
+            .map(|h| {
+                let ts = time::OffsetDateTime::now_utc() - time::Duration::hours(h.clamp(1, 720));
+                ts.format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+
+        let where_clause = "WHERE (?1 = '%%' OR domain LIKE ?1) AND (?2 = 'ALL' OR status = ?2) AND (?3 = 'ALL' OR query_type = ?3) AND (?4 = '' OR timestamp >= ?4)";
         let total: i64 = self
             .conn
             .query_row(
                 &format!("SELECT COUNT(*) FROM query_events {where_clause}"),
-                params![like, status],
+                params![like, status, qtype, since],
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
 
         let sql = format!(
-            "SELECT id, timestamp, domain, client_ip, query_type, status, upstream_latency_ms, filter_rule, reason FROM query_events {where_clause} ORDER BY timestamp DESC LIMIT ?3 OFFSET ?4"
+            "SELECT id, timestamp, domain, client_ip, query_type, status, upstream_latency_ms, filter_rule, reason FROM query_events {where_clause} ORDER BY timestamp DESC LIMIT ?5 OFFSET ?6"
         );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![like, status, limit, offset], |row| {
+            .query_map(params![like, status, qtype, since, limit, offset], |row| {
                 Ok(LogEntry {
                     id: row.get(0)?,
                     timestamp: row.get(1)?,
@@ -717,21 +791,26 @@ impl Store {
         Ok(())
     }
 
-    /// Hourly totals for the last `hours` hours, oldest first. Every bucket is
-    /// returned, including empty ones, so the chart keeps a stable axis.
+    /// Hourly buckets for <= 168h, daily buckets for up to 720h (30 days).
     pub fn history(&self, hours: i64) -> Result<Vec<HistoryBucket>, String> {
-        let hours = hours.clamp(1, 168);
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT strftime('%Y-%m-%dT%H:00:00', timestamp) AS bucket,
-                        COUNT(*) AS total,
-                        SUM(CASE WHEN status = 'BLOCKED' THEN 1 ELSE 0 END) AS blocked
-                 FROM query_events
-                 WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)
-                 GROUP BY bucket",
-            )
-            .map_err(|e| e.to_string())?;
+        let hours = hours.clamp(1, 720);
+        let daily = hours > 168;
+        let sql = if daily {
+            "SELECT strftime('%Y-%m-%d', timestamp) AS bucket,
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN status = 'BLOCKED' THEN 1 ELSE 0 END) AS blocked
+             FROM query_events
+             WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)
+             GROUP BY bucket"
+        } else {
+            "SELECT strftime('%Y-%m-%dT%H:00:00', timestamp) AS bucket,
+                    COUNT(*) AS total,
+                    SUM(CASE WHEN status = 'BLOCKED' THEN 1 ELSE 0 END) AS blocked
+             FROM query_events
+             WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1)
+             GROUP BY bucket"
+        };
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![format!("-{hours} hours")], |row| {
                 Ok(HistoryBucket {
@@ -749,6 +828,22 @@ impl Store {
         }
 
         let now = time::OffsetDateTime::now_utc();
+        if daily {
+            let days = (hours + 23) / 24;
+            let mut out = Vec::with_capacity(days as usize);
+            for offset in (0..days).rev() {
+                let at = now - time::Duration::days(offset);
+                let bucket = format!("{:04}-{:02}-{:02}", at.year(), at.month() as u8, at.day());
+                let (total, blocked) = found.get(&bucket).copied().unwrap_or((0, 0));
+                out.push(HistoryBucket {
+                    bucket,
+                    total,
+                    blocked,
+                });
+            }
+            return Ok(out);
+        }
+
         let mut out = Vec::with_capacity(hours as usize);
         for offset in (0..hours).rev() {
             let at = now - time::Duration::hours(offset);
@@ -884,6 +979,7 @@ mod tests {
             rule_count: 1,
             description: String::new(),
             category: "General".into(),
+            starred: false,
         };
         store.insert_subscription(&sub).unwrap();
         store
@@ -944,6 +1040,16 @@ mod tests {
         assert_eq!(buckets.len(), 24);
         assert_eq!(buckets.iter().map(|b| b.total).sum::<i64>(), 2);
         assert_eq!(buckets.iter().map(|b| b.blocked).sum::<i64>(), 1);
+
+        let daily = store.history(720).unwrap();
+        assert_eq!(daily.len(), 30);
+        assert_eq!(daily.iter().map(|b| b.total).sum::<i64>(), 2);
+
+        let (filtered, total) = store
+            .query_log("a.ex", "BLOCKED", "A", Some(24), 10, 0)
+            .unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(filtered[0].domain, "a.example");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

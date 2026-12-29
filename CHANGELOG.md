@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-29
+
+### Added
+- Redesigned BlockAds Desktop app icon (`src-tauri/icons/*`) and inline SVG `BrandLogo` mark using a minimalist laptop-with-blocked-ad X badge motif derived from the desktop brand reference.
+- Mineral-slate desktop redesign (`ENERGY 2 / RHYTHM 3 / MOTION 1`) eliminating nested bordered cards: 36-tick radial protection dial, DNS pipeline strip, collapsible sidebar with mobile bottom navigation, desktop query-log table, arc effectiveness gauge, interactive crosshair time-series chart, Dark/Light/System modes, and 5 WCAG AA accent presets (`green`, `blue`, `teal`, `amber`, `rose`).
+- English and Bahasa Indonesia localization dictionaries (`frontend/src/lib/i18n.ts`).
+- Expanded curated filter catalog to 9 HTTPS lists (adding AdGuard DNS, EasyPrivacy, and ABPVN Regional), starred subscriptions, and a background auto-update scheduler (`Off`, `6h`, `12h`, `24h`, `48h`) emitting `filters:updated`.
+- Pure-Rust DoH `sdns://` DNS stamp parser (protocol `0x02`) and embedded-credential rejection for upstream URLs.
+- Query log retention raised to 50,000 rows, record-type and time-range filters, CSV (formula-injection neutralized) and JSON export (max 5,000 rows), and quick per-row Block/Allow rule actions.
+- 30-day activity history window (`720` hours, aggregated into daily buckets above 7 days).
+- JSON backup and restore (2 MB limit, HTTPS-only validation, preserves Windows system DNS flag) and read-only DNS leak check probing the active DoH resolver and Windows adapter DNS servers.
+
 ## [0.5.1] - 2026-12-28
 
 ### Changed

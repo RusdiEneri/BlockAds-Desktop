@@ -2,19 +2,22 @@ import { useState } from 'react';
 import { NeoCard } from '../../components/NeoCard';
 import { NeoBadge } from '../../components/NeoBadge';
 import { NeoButton } from '../../components/NeoButton';
+import { ToggleSwitch } from '../../components/ToggleSwitch';
 import { ipc, errorMessage } from '../../lib/ipc';
+import type { Dict } from '../../lib/i18n';
 import type { CustomRule, RewriteRule } from '../../lib/types';
 
 interface CustomRulesViewProps {
   rules: CustomRule[];
   rewrites: RewriteRule[];
   onChanged: () => void;
+  dict: Dict;
 }
 
 const FIELD =
-  'w-full rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#8b949e] focus:border-[#39d353]';
+  'h-9 w-full rounded-[8px] border border-[var(--color-border-strong)] bg-[var(--color-bg)] px-3 text-[13px] text-[var(--color-on-surface)] outline-none placeholder:text-[var(--color-on-surface-variant)] focus:border-[var(--color-primary)]';
 
-export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewProps) {
+export function CustomRulesView({ rules, rewrites, onChanged, dict }: CustomRulesViewProps) {
   const [tab, setTab] = useState<'rules' | 'rewrites'>('rules');
   const [domain, setDomain] = useState('');
   const [action, setAction] = useState('BLOCK');
@@ -50,7 +53,13 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
     setError(null);
     setNotice(null);
     try {
-      await ipc.saveRewrite({ domain: rwDomain, type: rwType, target: rwTarget, ttl: 60, enabled: true });
+      await ipc.saveRewrite({
+        domain: rwDomain,
+        type: rwType,
+        target: rwTarget,
+        ttl: 60,
+        enabled: true,
+      });
       setNotice(`${rwDomain.toLowerCase()} now answers ${rwTarget}.`);
       setRwDomain('');
       setRwTarget('');
@@ -62,11 +71,11 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
     }
   }
 
-  async function mutate(action: () => Promise<unknown>, success: string) {
+  async function mutate(fn: () => Promise<unknown>, success: string) {
     setError(null);
     setNotice(null);
     try {
-      await action();
+      await fn();
       setNotice(success);
       onChanged();
     } catch (err) {
@@ -76,35 +85,59 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
 
   return (
     <div className="flex flex-col gap-4">
-      {notice ? <p className="rounded-xl bg-[#163822] px-4 py-2.5 text-[13px] text-[#86efac]">{notice}</p> : null}
+      {notice ? (
+        <p className="rounded-[10px] border border-[var(--color-ok-border)] bg-[var(--color-ok-container)] px-4 py-2 text-[13px] text-[var(--color-on-ok-container)]">
+          {notice}
+        </p>
+      ) : null}
       {error ? (
-        <p role="alert" className="rounded-xl bg-[#3f1518] px-4 py-2.5 text-[13px] text-[#fca5a5]">
+        <p
+          role="alert"
+          className="rounded-[10px] border border-[var(--color-error-border)] bg-[var(--color-error-container)] px-4 py-2 text-[13px] text-[var(--color-on-error-container)]"
+        >
           {error}
         </p>
       ) : null}
 
-      <div className="flex gap-2">
-        {(['rules', 'rewrites'] as const).map((value) => (
-          <button
-            key={value}
-            type="button"
-            onClick={() => setTab(value)}
-            aria-pressed={tab === value}
-            className={`h-9 rounded-full px-4 text-[13px] font-medium transition-colors ${
-              tab === value ? 'bg-[#163822] text-[#86efac]' : 'text-[#8b949e] hover:bg-[#21262d] hover:text-[#f0f6fc]'
-            }`}
-          >
-            {value === 'rules' ? 'Allow and block' : 'DNS rewrites'}
-          </button>
-        ))}
+      <div role="tablist" aria-label="Rule type" className="flex gap-1 border-b border-[var(--color-border)]">
+        {(
+          [
+            { id: 'rules', label: `Allow and block`, count: rules.length },
+            { id: 'rewrites', label: `DNS rewrites`, count: rewrites.length },
+          ] as const
+        ).map((value) => {
+          const active = tab === value.id;
+          return (
+            <button
+              key={value.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setTab(value.id)}
+              className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-4 py-2.5 text-[13px] font-medium transition-colors ${
+                active
+                  ? 'border-[var(--color-primary)] text-[var(--color-primary)]'
+                  : 'border-transparent text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)]'
+              }`}
+            >
+              <span>{value.label}</span>
+              <span className="mono-data text-[11px] text-[var(--color-on-surface-variant)]">
+                {value.count}
+              </span>
+            </button>
+          );
+        })}
       </div>
 
       {tab === 'rules' ? (
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[0.9fr_1.2fr]">
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[0.75fr_1.4fr]">
           <NeoCard title="New rule" subtitle="Custom rules override every subscribed list">
-            <form onSubmit={submitRule} className="flex flex-col gap-3">
+            <form onSubmit={(event) => void submitRule(event)} className="flex flex-col gap-3.5">
               <div>
-                <label htmlFor="rule-domain" className="mb-1 block text-[12px] text-[#8b949e]">
+                <label
+                  htmlFor="rule-domain"
+                  className="mb-1.5 block text-[12px] font-medium text-[var(--color-on-surface-variant)]"
+                >
                   Domain
                 </label>
                 <input
@@ -113,35 +146,43 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
                   onChange={(event) => setDomain(event.target.value)}
                   required
                   placeholder="ads.example.com"
-                  className={FIELD}
+                  className={`mono-data ${FIELD} placeholder:font-sans`}
                 />
               </div>
 
               <fieldset>
-                <legend className="mb-1 text-[12px] text-[#8b949e]">Verdict</legend>
-                <div className="flex gap-2">
-                  {['BLOCK', 'ALLOW'].map((value) => (
-                    <button
-                      key={value}
-                      type="button"
-                      onClick={() => setAction(value)}
-                      aria-pressed={action === value}
-                      className={`h-9 rounded-full px-4 text-[12px] font-medium transition-colors ${
-                        action === value
-                          ? value === 'BLOCK'
-                            ? 'bg-[#3f1518] text-[#fca5a5]'
-                            : 'bg-[#163822] text-[#86efac]'
-                          : 'text-[#8b949e] hover:bg-[#21262d]'
-                      }`}
-                    >
-                      {value === 'BLOCK' ? 'Block' : 'Allow'}
-                    </button>
-                  ))}
+                <legend className="mb-1.5 text-[12px] font-medium text-[var(--color-on-surface-variant)]">
+                  Verdict
+                </legend>
+                <div className="grid grid-cols-2 gap-1 rounded-[8px] border border-[var(--color-border)] bg-[var(--color-bg)] p-0.5">
+                  {(['BLOCK', 'ALLOW'] as const).map((value) => {
+                    const selected = action === value;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        onClick={() => setAction(value)}
+                        aria-pressed={selected}
+                        className={`h-8 rounded-[6px] text-[12px] font-semibold transition-colors ${
+                          selected
+                            ? value === 'BLOCK'
+                              ? 'bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
+                              : 'bg-[var(--color-ok-container)] text-[var(--color-on-ok-container)]'
+                            : 'text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)]'
+                        }`}
+                      >
+                        {value === 'BLOCK' ? dict.blockAction : dict.allowAction}
+                      </button>
+                    );
+                  })}
                 </div>
               </fieldset>
 
               <div>
-                <label htmlFor="rule-notes" className="mb-1 block text-[12px] text-[#8b949e]">
+                <label
+                  htmlFor="rule-notes"
+                  className="mb-1.5 block text-[12px] font-medium text-[var(--color-on-surface-variant)]"
+                >
                   Note (optional)
                 </label>
                 <input
@@ -159,46 +200,63 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
             </form>
           </NeoCard>
 
-          <NeoCard title="Rules" subtitle={`${rules.length} custom entries`}>
+          <NeoCard
+            title={dict.navRules}
+            subtitle={`${rules.length} custom entries`}
+            noPadding
+          >
             {rules.length === 0 ? (
-              <p className="py-10 text-center text-[13px] leading-5 text-[#8b949e]">
-                No custom rules yet. Add one to override a list for a single domain.
+              <p className="px-5 py-12 text-center text-[13px] leading-5 text-[var(--color-on-surface-variant)]">
+                No custom rules yet. Add a domain on the left to override a filter list.
               </p>
             ) : (
-              <ul className="flex max-h-[520px] flex-col gap-2 overflow-y-auto">
+              <ul className="max-h-[540px] divide-y divide-[var(--color-border)] overflow-y-auto">
                 {rules.map((rule) => (
-                  <li key={rule.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#1b2028] px-3 py-2.5">
-                    <div className="min-w-0">
+                  <li
+                    key={rule.id}
+                    className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 transition-colors hover:bg-[var(--color-surface-elevated)]"
+                  >
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <NeoBadge tone={rule.action === 'BLOCK' ? 'blocked' : 'active'}>{rule.action}</NeoBadge>
-                        <span className="truncate text-[13px] text-[#f0f6fc]" title={rule.domain}>
+                        <NeoBadge tone={rule.action === 'BLOCK' ? 'blocked' : 'active'}>
+                          {rule.action}
+                        </NeoBadge>
+                        <span
+                          className="mono-data truncate text-[13px] font-medium text-[var(--color-on-surface)]"
+                          title={rule.domain}
+                        >
                           {rule.domain}
                         </span>
                       </div>
-                      {rule.notes ? <p className="mt-1 text-[11px] text-[#8b949e]">{rule.notes}</p> : null}
+                      {rule.notes ? (
+                        <p className="mt-1 text-[11.5px] text-[var(--color-on-surface-variant)]">
+                          {rule.notes}
+                        </p>
+                      ) : null}
                     </div>
-                    <div className="flex items-center gap-3">
-                      <label className="flex items-center gap-1.5 text-[11px] text-[#8b949e]">
-                        <input
-                          type="checkbox"
-                          checked={rule.enabled}
-                          onChange={(event) =>
-                            mutate(
-                              () => ipc.toggleCustomRule(rule.id, event.target.checked),
-                              `${rule.domain} ${event.target.checked ? 'enabled' : 'disabled'}.`
-                            )
-                          }
-                          className="h-4 w-4 accent-[#39d353]"
-                        />
-                        On
-                      </label>
-                      <NeoButton
-                        size="sm"
-                        variant="text"
-                        onClick={() => mutate(() => ipc.deleteCustomRule(rule.id), `${rule.domain} removed.`)}
+                    <div className="flex shrink-0 items-center gap-3">
+                      <ToggleSwitch
+                        checked={rule.enabled}
+                        label={`Toggle rule ${rule.domain}`}
+                        onChange={(checked) =>
+                          void mutate(
+                            () => ipc.toggleCustomRule(rule.id, checked),
+                            `${rule.domain} ${checked ? 'enabled' : 'disabled'}.`
+                          )
+                        }
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void mutate(
+                            () => ipc.deleteCustomRule(rule.id),
+                            `${rule.domain} removed.`
+                          )
+                        }
+                        className="text-[12px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-danger)]"
                       >
                         Remove
-                      </NeoButton>
+                      </button>
                     </div>
                   </li>
                 ))}
@@ -207,12 +265,18 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
           </NeoCard>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[0.9fr_1.2fr]">
-          <NeoCard title="New rewrite" subtitle="Answers before blocklists and before the cache">
-            <form onSubmit={submitRewrite} className="flex flex-col gap-3">
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[0.75fr_1.4fr]">
+          <NeoCard
+            title="New rewrite"
+            subtitle="Answers before SafeSearch, blocklists, and cache"
+          >
+            <form onSubmit={(event) => void submitRewrite(event)} className="flex flex-col gap-3.5">
               <div>
-                <label htmlFor="rw-domain" className="mb-1 block text-[12px] text-[#8b949e]">
-                  Name
+                <label
+                  htmlFor="rw-domain"
+                  className="mb-1.5 block text-[12px] font-medium text-[var(--color-on-surface-variant)]"
+                >
+                  Hostname
                 </label>
                 <input
                   id="rw-domain"
@@ -220,13 +284,16 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
                   onChange={(event) => setRwDomain(event.target.value)}
                   required
                   placeholder="nas.home.arpa"
-                  className={FIELD}
+                  className={`mono-data ${FIELD} placeholder:font-sans`}
                 />
               </div>
 
-              <div className="flex gap-2">
-                <div className="w-28">
-                  <label htmlFor="rw-type" className="mb-1 block text-[12px] text-[#8b949e]">
+              <div className="grid grid-cols-[100px_1fr] gap-2">
+                <div>
+                  <label
+                    htmlFor="rw-type"
+                    className="mb-1.5 block text-[12px] font-medium text-[var(--color-on-surface-variant)]"
+                  >
                     Type
                   </label>
                   <select
@@ -240,8 +307,11 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
                     <option value="CNAME">CNAME</option>
                   </select>
                 </div>
-                <div className="flex-1">
-                  <label htmlFor="rw-target" className="mb-1 block text-[12px] text-[#8b949e]">
+                <div>
+                  <label
+                    htmlFor="rw-target"
+                    className="mb-1.5 block text-[12px] font-medium text-[var(--color-on-surface-variant)]"
+                  >
                     Target
                   </label>
                   <input
@@ -250,7 +320,7 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
                     onChange={(event) => setRwTarget(event.target.value)}
                     required
                     placeholder={rwType === 'CNAME' ? 'target.home.arpa' : '192.168.1.10'}
-                    className={FIELD}
+                    className={`mono-data ${FIELD} placeholder:font-sans`}
                   />
                 </div>
               </div>
@@ -261,36 +331,40 @@ export function CustomRulesView({ rules, rewrites, onChanged }: CustomRulesViewP
             </form>
           </NeoCard>
 
-          <NeoCard title="Rewrites" subtitle={`${rewrites.length} local records`}>
+          <NeoCard title="Rewrites" subtitle={`${rewrites.length} local records`} noPadding>
             {rewrites.length === 0 ? (
-              <p className="py-10 text-center text-[13px] leading-5 text-[#8b949e]">
-                No rewrites. Add one to resolve a local hostname without asking the upstream resolver.
+              <p className="px-5 py-12 text-center text-[13px] leading-5 text-[var(--color-on-surface-variant)]">
+                No rewrites. Add one on the left to answer a local hostname without asking upstream.
               </p>
             ) : (
-              <ul className="flex flex-col gap-2">
+              <ul className="divide-y divide-[var(--color-border)]">
                 {rewrites.map((rule) => (
                   <li
                     key={`${rule.domain}-${rule.type}`}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#1b2028] px-3 py-2.5"
+                    className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 transition-colors hover:bg-[var(--color-surface-elevated)]"
                   >
                     <div className="flex flex-wrap items-center gap-2 text-[13px]">
                       <NeoBadge tone="info">{rule.type}</NeoBadge>
-                      <span className="text-[#f0f6fc]">{rule.domain}</span>
-                      <span className="text-[#8b949e]">to</span>
-                      <span className="text-[#86efac]">{rule.target}</span>
+                      <span className="mono-data font-medium text-[var(--color-on-surface)]">
+                        {rule.domain}
+                      </span>
+                      <span className="text-[var(--color-on-surface-variant)]">to</span>
+                      <span className="mono-data text-[var(--color-on-ok-container)]">
+                        {rule.target}
+                      </span>
                     </div>
-                    <NeoButton
-                      size="sm"
-                      variant="text"
+                    <button
+                      type="button"
                       onClick={() =>
-                        mutate(
+                        void mutate(
                           () => ipc.deleteRewrite(rule.domain, rule.type),
                           `${rule.domain} rewrite removed.`
                         )
                       }
+                      className="text-[12px] font-medium text-[var(--color-on-surface-variant)] hover:text-[var(--color-danger)]"
                     >
                       Remove
-                    </NeoButton>
+                    </button>
                   </li>
                 ))}
               </ul>

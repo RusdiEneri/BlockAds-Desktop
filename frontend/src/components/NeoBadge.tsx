@@ -1,19 +1,20 @@
 import React from 'react';
 
-/*
-  Status chip. The Android app renders these as Material 3 rounded containers
-  (12dp) with a label colour pair, never as glowing capsules, so the shape here
-  is a rounded rect and the tone only sets text/background contrast.
-*/
 export type BadgeTone = 'active' | 'idle' | 'blocked' | 'info' | 'neutral' | 'warn';
 
 const TONES: Record<BadgeTone, string> = {
-  active: 'bg-[#163822] text-[#86efac]',
-  idle: 'bg-[#2b1d1d] text-[#fca5a5]',
-  blocked: 'bg-[#3f1518] text-[#fca5a5]',
-  info: 'bg-[#172b4d] text-[#93c5fd]',
-  neutral: 'bg-[#21262d] text-[#8b949e]',
-  warn: 'bg-[#3a2a10] text-[#ffc107]',
+  active:
+    'border-[var(--color-ok-border)] bg-[var(--color-ok-container)] text-[var(--color-on-ok-container)]',
+  idle:
+    'border-[var(--color-error-border)] bg-[var(--color-error-container)] text-[var(--color-on-error-container)]',
+  blocked:
+    'border-[var(--color-error-border)] bg-[var(--color-error-container)] text-[var(--color-on-error-container)]',
+  info:
+    'border-[var(--color-info-border)] bg-[var(--color-info-container)] text-[var(--color-on-info-container)]',
+  neutral:
+    'border-[var(--color-border)] bg-[var(--color-surface-elevated)] text-[var(--color-on-surface-variant)]',
+  warn:
+    'border-[var(--color-warn-border)] bg-[var(--color-warn-container)] text-[var(--color-on-warn-container)]',
 };
 
 interface NeoBadgeProps {
@@ -22,9 +23,13 @@ interface NeoBadgeProps {
   className?: string;
 }
 
-export const NeoBadge: React.FC<NeoBadgeProps> = ({ children, tone = 'neutral', className = '' }) => (
+export const NeoBadge: React.FC<NeoBadgeProps> = ({
+  children,
+  tone = 'neutral',
+  className = '',
+}) => (
   <span
-    className={`inline-flex shrink-0 items-center rounded-xl px-2.5 py-1 text-[11px] font-semibold leading-4 tracking-[0.02em] ${TONES[tone]} ${className}`}
+    className={`inline-flex shrink-0 items-center rounded-[5px] border px-2 py-0.5 text-[11px] font-medium leading-4 tracking-[0.01em] ${TONES[tone]} ${className}`}
   >
     {children}
   </span>

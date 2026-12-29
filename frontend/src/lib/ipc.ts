@@ -9,19 +9,18 @@ import type {
   FilterList,
   FilterPreview,
   HistoryBucket,
+  ImportSummary,
   LiveEvent,
   ProtectionStatus,
   QueryLogEntry,
-  RewriteRule,  SafeSearchRow,
+  RewriteRule,
+  SafeSearchRow,
+  SchedulerStatus,
   StartupStatus,
   TelemetryStats,
   UpdateResult,
 } from './types';
 
-/**
- * Thin wrapper around Tauri invoke. Commands are declared once here so views
- * never spell command names or payload shapes themselves.
- */
 export const ipc = {
   getAppInfo: () => invoke<AppInfo>('get_app_info'),
   getProtectionStatus: () => invoke<ProtectionStatus>('get_protection_status'),
@@ -29,13 +28,29 @@ export const ipc = {
   getTelemetry: () => invoke<TelemetryStats>('get_telemetry'),
   getLiveFeed: () => invoke<LiveEvent[]>('get_live_feed'),
 
-  getQueryLog: (domain: string, status: string, limit = 100, offset = 0) =>
+  getQueryLog: (
+    domain: string,
+    status: string,
+    limit = 100,
+    offset = 0,
+    queryType: string | null = null,
+    hours: number | null = null
+  ) =>
     invoke<{ entries: QueryLogEntry[]; total: number }>('get_query_log', {
       domain,
       status,
+      queryType,
+      hours,
       limit,
       offset,
     }),
+  exportQueryLog: (
+    domain: string,
+    status: string,
+    queryType: string | null,
+    hours: number | null,
+    format: 'csv' | 'json'
+  ) => invoke<string>('export_query_log', { domain, status, queryType, hours, format }),
   getHistory: (hours: number) => invoke<HistoryBucket[]>('get_history', { hours }),
   clearQueryLog: () => invoke<void>('clear_query_log'),
   simulateQuery: (domain: string, queryType = 'A') =>
@@ -48,6 +63,8 @@ export const ipc = {
   getCatalog: () => invoke<CatalogRow[]>('get_catalog'),
   toggleFilterList: (id: string, enabled: boolean) =>
     invoke<FilterList[]>('toggle_filter_list', { id, enabled }),
+  toggleFilterStar: (id: string, starred: boolean) =>
+    invoke<FilterList[]>('toggle_filter_star', { id, starred }),
   deleteFilterList: (id: string) => invoke<FilterList[]>('delete_filter_list', { id }),
   refreshFilter: (id: string) => invoke<UpdateResult>('refresh_filter', { id }),
   refreshAllFilters: () => invoke<UpdateResult[]>('refresh_all_filters'),
@@ -66,6 +83,9 @@ export const ipc = {
       description,
     }),
   previewFilterUrl: (url: string) => invoke<FilterPreview>('preview_filter_url', { url }),
+  getSchedulerStatus: () => invoke<SchedulerStatus>('get_scheduler_status'),
+  setFilterUpdateInterval: (hours: number) =>
+    invoke<SchedulerStatus>('set_filter_update_interval', { hours }),
 
   getCustomRules: () => invoke<CustomRule[]>('get_custom_rules'),
   addCustomRule: (domain: string, action: string, notes: string) =>
@@ -79,6 +99,9 @@ export const ipc = {
   getSettings: () => invoke<AppSettings>('get_settings'),
   updateUpstream: (url: string, bootstrap: string) =>
     invoke<AppSettings>('update_upstream', { url, bootstrap }),
+  exportBackup: () => invoke<string>('export_backup'),
+  importBackup: (rawJson: string) => invoke<ImportSummary>('import_backup', { rawJson }),
+  checkDnsLeak: () => invoke<DiagnosticCheck[]>('check_dns_leak'),
 
   getRewrites: () => invoke<RewriteRule[]>('get_rewrites'),
   saveRewrite: (rule: RewriteRule) => invoke<RewriteRule[]>('save_rewrite', { rule }),
@@ -99,10 +122,22 @@ export const ipc = {
     listen<LiveEvent>('query:event', (event) => callback(event.payload)),
   onProtectionChanged: (callback: (status: ProtectionStatus) => void): Promise<UnlistenFn> =>
     listen<ProtectionStatus>('protection:changed', (event) => callback(event.payload)),
+  onFiltersUpdated: (callback: () => void): Promise<UnlistenFn> =>
+    listen<void>('filters:updated', () => callback()),
 };
 
 export function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (typeof err === 'string') return err;
   return 'Unexpected engine error.';
+}
+
+export function triggerTextDownload(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

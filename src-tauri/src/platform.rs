@@ -386,6 +386,35 @@ fn snapshot_connected_adapters() -> Result<Vec<AdapterDnsBackup>, String> {
     Ok(out)
 }
 
+/// Public wrapper returning active IPv4 adapter DNS settings for diagnostics.
+pub fn adapter_dns_servers() -> Result<Vec<(String, Vec<String>)>, String> {
+    let names = connected_adapter_names()?;
+    let mut out = Vec::with_capacity(names.len());
+    for alias in names {
+        let v4_out = run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ip",
+                "show",
+                "dnsservers",
+                &format!("name={alias}"),
+            ],
+        )
+        .unwrap_or_default();
+        let servers: Vec<String> = v4_out
+            .lines()
+            .filter_map(|line| {
+                let candidate = line.rsplit(':').next().unwrap_or(line).trim();
+                let ip: std::net::IpAddr = candidate.parse().ok()?;
+                Some(ip.to_string())
+            })
+            .collect();
+        out.push((alias, servers));
+    }
+    Ok(out)
+}
+
 fn connected_adapter_names() -> Result<Vec<String>, String> {
     let output = run_hidden(
         "powershell",

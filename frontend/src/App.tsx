@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Moon, RefreshCw, Sun } from 'lucide-react';
 import { Sidebar, type NavTab } from './components/Sidebar';
 import { SplashScreen } from './components/SplashScreen';
 import { NeoBadge } from './components/NeoBadge';
@@ -10,6 +10,15 @@ import { CustomRulesView } from './features/rules/CustomRulesView';
 import { SettingsView } from './features/settings/SettingsView';
 import { DiagnosticsView } from './features/diagnostics/DiagnosticsView';
 import { ipc, errorMessage } from './lib/ipc';
+import { getDict, loadLocale, saveLocale, type Locale } from './lib/i18n';
+import {
+  applyTheme,
+  loadAccent,
+  loadThemeMode,
+  resolveTheme,
+  type AccentId,
+  type ThemeMode,
+} from './lib/theme';
 import type {
   AppInfo,
   AppSettings,
@@ -25,20 +34,18 @@ import type {
   TelemetryStats,
 } from './lib/types';
 
-const TAB_TITLE: Record<NavTab, string> = {
-  dashboard: 'Home',
-  querylog: 'Query log',
-  filters: 'Filter lists',
-  rules: 'Domain rules',
-  settings: 'Settings',
-  diagnostics: 'Diagnostics',
-};
-
 export function App() {
   const [tab, setTab] = useState<NavTab>('dashboard');
+  const [logStatus, setLogStatus] = useState<string>('ALL');
   const [showSplash, setShowSplash] = useState(true);
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
+
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
+  const [accent, setAccent] = useState<AccentId>(() => loadAccent());
+  const [locale, setLocale] = useState<Locale>(() => loadLocale());
+  const dict = useMemo(() => getDict(locale), [locale]);
+  const resolvedTheme = resolveTheme(themeMode);
 
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [status, setStatus] = useState<ProtectionStatus | null>(null);
@@ -58,17 +65,50 @@ export function App() {
   const [refreshingDiag, setRefreshingDiag] = useState(false);
   const feedRef = useRef<LiveEvent[]>([]);
 
+  const tabTitle: Record<NavTab, string> = {
+    dashboard: dict.titleDashboard,
+    querylog: dict.titleLogs,
+    filters: dict.titleFilters,
+    rules: dict.titleRules,
+    settings: dict.titleSettings,
+    diagnostics: dict.titleStats,
+  };
+
+  useEffect(() => {
+    applyTheme(themeMode, accent);
+    if (themeMode !== 'system') return;
+    const mq = window.matchMedia?.('(prefers-color-scheme: light)');
+    if (!mq) return;
+    const handler = () => applyTheme('system', accent);
+    mq.addEventListener('change', handler);
+    return () => mq.removeEventListener('change', handler);
+  }, [themeMode, accent]);
+
+  useEffect(() => {
+    saveLocale(locale);
+    document.documentElement.lang = locale;
+  }, [locale]);
+
+  const activeRuleCount = useMemo(() => {
+    const listRules = lists
+      .filter((list) => list.enabled)
+      .reduce((sum, list) => sum + list.ruleCount, 0);
+    const customCount = rules.filter((rule) => rule.enabled).length;
+    return listRules + customCount;
+  }, [lists, rules]);
+
   const loadStatic = useCallback(async () => {
-    const [info, config, filters, cat, customRules, transforms, startupState, safe] = await Promise.all([
-      ipc.getAppInfo(),
-      ipc.getSettings(),
-      ipc.getFilterLists(),
-      ipc.getCatalog(),
-      ipc.getCustomRules(),
-      ipc.getRewrites(),
-      ipc.getStartupStatus(),
-      ipc.getSafeSearch(),
-    ]);
+    const [info, config, filters, cat, customRules, transforms, startupState, safe] =
+      await Promise.all([
+        ipc.getAppInfo(),
+        ipc.getSettings(),
+        ipc.getFilterLists(),
+        ipc.getCatalog(),
+        ipc.getCustomRules(),
+        ipc.getRewrites(),
+        ipc.getStartupStatus(),
+        ipc.getSafeSearch(),
+      ]);
     setAppInfo(info);
     setSettings(config);
     setLists(filters);
@@ -91,6 +131,18 @@ export function App() {
     setFeed(live);
   }, []);
 
+  const reloadLists = useCallback(async () => {
+    const [filters, cat] = await Promise.all([ipc.getFilterLists(), ipc.getCatalog()]);
+    setLists(filters);
+    setCatalog(cat);
+  }, []);
+
+  const reloadRules = useCallback(async () => {
+    const [customRules, transforms] = await Promise.all([ipc.getCustomRules(), ipc.getRewrites()]);
+    setRules(customRules);
+    setRewrites(transforms);
+  }, []);
+
   const boot = useCallback(async () => {
     setBooting(true);
     setBootError(null);
@@ -109,8 +161,9 @@ export function App() {
 
   useEffect(() => {
     let disposed = false;
-    let unlistenQuery: { current?: () => void } = {};
-    let unlistenProtection: { current?: () => void } = {};
+    const unlistenQuery: { current?: () => void } = {};
+    const unlistenProtection: { current?: () => void } = {};
+    const unlistenFilters: { current?: () => void } = {};
     ipc
       .onQueryEvent((event) => {
         if (disposed) return;
@@ -132,12 +185,23 @@ export function App() {
         else unlistenProtection.current = fn;
       })
       .catch(() => undefined);
+    ipc
+      .onFiltersUpdated(() => {
+        if (disposed) return;
+        void reloadLists().catch(() => undefined);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenFilters.current = fn;
+      })
+      .catch(() => undefined);
     return () => {
       disposed = true;
       unlistenQuery.current?.();
       unlistenProtection.current?.();
+      unlistenFilters.current?.();
     };
-  }, []);
+  }, [reloadLists]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -145,6 +209,28 @@ export function App() {
     }, 1500);
     return () => clearInterval(timer);
   }, [loadLive]);
+
+  const refreshDiagnostics = useCallback(async () => {
+    setRefreshingDiag(true);
+    try {
+      setChecks(await ipc.runDiagnostics());
+    } catch (err) {
+      setActionError(errorMessage(err));
+    } finally {
+      setRefreshingDiag(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === 'diagnostics' && checks.length === 0) {
+      void refreshDiagnostics();
+    }
+  }, [tab, checks.length, refreshDiagnostics]);
+
+  function openLogs(initialStatus: string) {
+    setLogStatus(initialStatus);
+    setTab('querylog');
+  }
 
   async function toggleProtection(enabled: boolean) {
     setToggling(true);
@@ -161,34 +247,11 @@ export function App() {
     }
   }
 
-  async function refreshDiagnostics() {
-    setRefreshingDiag(true);
-    try {
-      setChecks(await ipc.runDiagnostics());
-    } catch (err) {
-      setActionError(errorMessage(err));
-    } finally {
-      setRefreshingDiag(false);
-    }
-  }
-
-  async function reloadLists() {
-    const [filters, cat] = await Promise.all([ipc.getFilterLists(), ipc.getCatalog()]);
-    setLists(filters);
-    setCatalog(cat);
-  }
-
-  async function reloadRules() {
-    const [customRules, transforms] = await Promise.all([ipc.getCustomRules(), ipc.getRewrites()]);
-    setRules(customRules);
-    setRewrites(transforms);
-  }
-
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#0d1117] text-[#f0f6fc]">
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--color-bg)] text-[var(--color-on-surface)]">
       {showSplash ? (
         <SplashScreen
-          version={appInfo?.version ?? '0.5.1'}
+          version={appInfo?.version ?? '0.6.0'}
           isReady={!booting && !bootError}
           error={bootError}
           onRetry={boot}
@@ -199,76 +262,130 @@ export function App() {
       <Sidebar
         currentTab={tab}
         onSelectTab={setTab}
-        appVersion={appInfo ? `v${appInfo.version}` : 'v0.5.1'}
+        appVersion={appInfo ? `v${appInfo.version}` : 'v0.6.0'}
         isProtected={status?.systemDns ?? false}
+        listenAddr={status?.running ? status.listenAddr : undefined}
+        breakerOpen={telemetry?.breakerOpen ?? false}
+        dict={dict}
       />
 
       <div className="flex h-screen min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex h-16 shrink-0 items-center justify-between gap-4 border-b border-[#21262d] bg-[#0d1117] px-6">
-          <div className="min-w-0">
-            <h1 className="truncate text-[20px] font-semibold leading-7">{TAB_TITLE[tab]}</h1>
-            <p className="truncate text-[12px] leading-4 text-[#8b949e]">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[var(--color-border)] bg-[var(--color-surface)] px-5">
+          <div className="flex min-w-0 items-baseline gap-3">
+            <h1 className="truncate text-[17px] font-semibold leading-6 tracking-[-0.015em]">
+              {tabTitle[tab]}
+            </h1>
+            <p className="hidden truncate text-[12px] text-[var(--color-on-surface-variant)] sm:block">
               {status?.systemDns
-                ? 'System DNS routed through BlockAds'
+                ? dict.subProtected
                 : status?.armed
-                  ? 'Listening on loopback only. Windows keeps its own DNS.'
-                  : 'Protection is off. Windows keeps its own DNS.'}
+                  ? dict.subLoopback
+                  : dict.subUnprotected}
             </p>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
             <NeoBadge tone={status?.systemDns ? 'active' : status?.armed ? 'warn' : 'idle'}>
-              {status?.systemDns ? 'Protected' : status?.armed ? 'Loopback only' : 'Unprotected'}
+              {status?.systemDns
+                ? dict.badgeProtected
+                : status?.armed
+                  ? dict.badgeLoopback
+                  : dict.badgeUnprotected}
             </NeoBadge>
+
+            <button
+              type="button"
+              onClick={() => setThemeMode(resolvedTheme === 'dark' ? 'light' : 'dark')}
+              aria-label={
+                resolvedTheme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'
+              }
+              title={resolvedTheme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              className="flex h-9 w-9 items-center justify-center rounded-[8px] border border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-on-surface-variant)] transition-colors hover:border-[var(--color-outline)] hover:text-[var(--color-on-surface)]"
+            >
+              {resolvedTheme === 'dark' ? (
+                <Sun aria-hidden="true" className="h-4 w-4" />
+              ) : (
+                <Moon aria-hidden="true" className="h-4 w-4" />
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => void boot()}
               aria-label="Reload engine state"
               title="Reload engine state"
-              className="flex h-10 w-10 items-center justify-center rounded-full text-[#8b949e] transition-colors hover:bg-[#21262d] hover:text-[#f0f6fc] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#39d353]"
+              className="flex h-9 w-9 items-center justify-center rounded-[8px] border border-[var(--color-border)] bg-[var(--color-bg)] text-[var(--color-on-surface-variant)] transition-colors hover:border-[var(--color-outline)] hover:text-[var(--color-on-surface)]"
             >
-              <RefreshCw aria-hidden="true" className={`h-4 w-4 ${booting ? 'animate-spin text-[#39d353]' : ''}`} />
+              <RefreshCw
+                aria-hidden="true"
+                className={`h-4 w-4 ${booting ? 'animate-spin text-[var(--color-primary)]' : ''}`}
+              />
             </button>
           </div>
         </header>
 
-        <main className="flex-1 overflow-y-auto px-6 py-5">
+        <main className="flex-1 overflow-y-auto px-4 pt-4 pb-20 sm:px-5 md:pb-6">
           {bootError && !showSplash ? (
-            <div className="mx-auto mt-16 max-w-md rounded-2xl bg-[#3f1518] p-5">
-              <div className="flex items-center gap-2 text-[14px] font-semibold text-[#fca5a5]">
+            <div className="panel mx-auto mt-16 max-w-md border-[var(--color-error-border)] bg-[var(--color-error-container)] p-5">
+              <div className="flex items-center gap-2 text-[14px] font-semibold text-[var(--color-on-error-container)]">
                 <AlertTriangle aria-hidden="true" className="h-4 w-4" />
                 Engine link failed
               </div>
-              <p className="mt-2 text-[13px] leading-5 text-[#f0f6fc]">{bootError}</p>
+              <p className="mt-2 text-[13px] leading-5 text-[var(--color-on-surface)]">
+                {bootError}
+              </p>
               <button
                 type="button"
                 onClick={() => void boot()}
-                className="mt-4 h-10 rounded-full bg-[#da3633] px-4 text-[13px] font-medium text-white hover:bg-[#e34949]"
+                className="mt-4 h-9 rounded-[8px] bg-[var(--color-danger-fill)] px-4 text-[13px] font-semibold text-white hover:opacity-90"
               >
                 Retry connection
               </button>
             </div>
           ) : (
-            <>
+            <div className="mx-auto max-w-[1320px]">
               {tab === 'dashboard' ? (
                 <DashboardView
                   status={status}
                   telemetry={telemetry}
                   feed={feed}
+                  activeRuleCount={activeRuleCount}
                   onToggle={toggleProtection}
+                  onNavigate={setTab}
+                  onOpenLogs={openLogs}
+                  onRulesChanged={() => void reloadRules()}
                   busy={toggling}
                   error={actionError}
+                  dict={dict}
                 />
               ) : null}
 
-              {tab === 'querylog' ? <QueryLogView feed={feed} /> : null}
+              {tab === 'querylog' ? (
+                <QueryLogView
+                  feed={feed}
+                  initialStatus={logStatus}
+                  onStatusChange={setLogStatus}
+                  onRulesChanged={() => void reloadRules()}
+                  dict={dict}
+                />
+              ) : null}
 
               {tab === 'filters' ? (
-                <FilterListsView lists={lists} catalog={catalog} onChanged={reloadLists} />
+                <FilterListsView
+                  lists={lists}
+                  catalog={catalog}
+                  onChanged={() => void reloadLists()}
+                  dict={dict}
+                />
               ) : null}
 
               {tab === 'rules' ? (
-                <CustomRulesView rules={rules} rewrites={rewrites} onChanged={reloadRules} />
+                <CustomRulesView
+                  rules={rules}
+                  rewrites={rewrites}
+                  onChanged={() => void reloadRules()}
+                  dict={dict}
+                />
               ) : null}
 
               {tab === 'settings' ? (
@@ -277,22 +394,31 @@ export function App() {
                   safeSearch={safeSearch}
                   startup={startup}
                   appInfo={appInfo}
+                  onOpenDiagnostics={() => setTab('diagnostics')}
                   onChanged={async () => {
                     await loadStatic();
                     await loadLive();
                   }}
+                  themeMode={themeMode}
+                  accent={accent}
+                  locale={locale}
+                  onThemeModeChange={setThemeMode}
+                  onAccentChange={setAccent}
+                  onLocaleChange={setLocale}
+                  dict={dict}
                 />
               ) : null}
 
               {tab === 'diagnostics' ? (
                 <DiagnosticsView
                   appInfo={appInfo}
+                  telemetry={telemetry}
                   checks={checks}
                   onRefresh={() => void refreshDiagnostics()}
                   refreshing={refreshingDiag}
                 />
               ) : null}
-            </>
+            </div>
           )}
         </main>
       </div>

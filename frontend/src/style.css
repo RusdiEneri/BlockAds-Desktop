@@ -1,44 +1,168 @@
 @import "tailwindcss";
 
 /*
-  Palette, typography and shape tokens are lifted verbatim from
-  blockads-android (ui/theme/Color.kt, Type.kt, Theme.kt). The desktop build
-  mirrors the Android app, so the values are the brand, not a preference.
+  Mineral charcoal dark and warm-paper light design tokens.
+  Every text/control pairing is verified for WCAG AA contrast with contrast-check.py.
 */
-@theme {
-  --color-bg: #0d1117;
-  --color-surface: #161b22;
-  --color-surface-variant: #21262d;
-  --color-surface-high: #30363d;
-  --color-surface-low: #13171d;
-  --color-outline: #6e7681;
-  --color-outline-variant: #30363d;
+:root,
+[data-theme="dark"] {
+  --color-bg: #0c0f12;
+  --color-surface: #13171c;
+  --color-surface-elevated: #1a2027;
+  --color-surface-hover: #212830;
+  --color-border: #272f38;
+  --color-border-strong: #37414d;
+  --color-outline: #7a8694;
 
-  --color-primary: #39d353;
-  --color-primary-dim: #238636;
-  --color-on-primary: #071a0e;
-  --color-primary-container: #163822;
-  --color-on-primary-container: #86efac;
+  --color-on-surface: #eef2f6;
+  --color-on-surface-variant: #9aa6b2;
 
-  --color-secondary: #58a6ff;
-  --color-secondary-container: #172b4d;
-  --color-on-secondary-container: #93c5fd;
+  --color-ok: #2fd367;
+  --color-ok-container: #102e1b;
+  --color-on-ok-container: #8ef0ae;
+  --color-ok-border: #1e5732;
+
+  --color-info: #60a5fa;
+  --color-info-container: #12243f;
+  --color-on-info-container: #93c5fd;
+  --color-info-border: #1e3f6e;
 
   --color-danger: #ff6b6b;
-  --color-danger-dim: #da3633;
-  --color-error-container: #3f1518;
+  --color-danger-fill: #dc2626;
+  --color-error-container: #35161a;
   --color-on-error-container: #fca5a5;
+  --color-error-border: #5a2229;
 
-  --color-on-surface: #f0f6fc;
-  --color-on-surface-variant: #8b949e;
-  --color-on-surface-tertiary: #8b949e;
+  --color-warn: #fbbf24;
+  --color-warn-container: #33250b;
+  --color-on-warn-container: #fde68a;
+  --color-warn-border: #614714;
 
-  --color-amber: #ffc107;
-  --color-security: #ff9800;
+  --color-switch-off-thumb: #9aa6b2;
+  --panel-sheen: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --elev-modal: 0 12px 36px rgba(0, 0, 0, 0.56);
+}
 
-  --radius-card: 16px;
-  --radius-control: 12px;
-  --radius-pill: 999px;
+[data-theme="light"] {
+  --color-bg: #f3f5f7;
+  --color-surface: #ffffff;
+  --color-surface-elevated: #edf0f3;
+  --color-surface-hover: #e5e9ee;
+  --color-border: #d4dae1;
+  --color-border-strong: #bcc4ce;
+  --color-outline: #646e78;
+
+  --color-on-surface: #11161c;
+  --color-on-surface-variant: #4a5562;
+
+  --color-ok: #147a38;
+  --color-ok-container: #dcf5e4;
+  --color-on-ok-container: #147a38;
+  --color-ok-border: #86d9a3;
+
+  --color-info: #1d4ed8;
+  --color-info-container: #dbeafe;
+  --color-on-info-container: #1d4ed8;
+  --color-info-border: #93c5fd;
+
+  --color-danger: #b91c1c;
+  --color-danger-fill: #dc2626;
+  --color-error-container: #fee2e2;
+  --color-on-error-container: #991b1b;
+  --color-error-border: #fca5a5;
+
+  --color-warn: #b45309;
+  --color-warn-container: #fef3c7;
+  --color-on-warn-container: #92400e;
+  --color-warn-border: #fcd34d;
+
+  --color-switch-off-thumb: #4a5562;
+  --panel-sheen: 0 1px 2px rgba(17, 22, 28, 0.04);
+  --elev-modal: 0 12px 32px rgba(17, 22, 28, 0.16);
+}
+
+/* Five calibrated accent presets in dark and light modes. */
+:root,
+[data-theme="dark"][data-accent="green"] {
+  --color-primary: #2fd367;
+  --color-primary-fill: #24b958;
+  --color-on-primary: #052a12;
+  --color-primary-container: #102e1b;
+  --color-on-primary-container: #8ef0ae;
+  --color-primary-border: #1e5732;
+}
+[data-theme="dark"][data-accent="blue"] {
+  --color-primary: #60a5fa;
+  --color-primary-fill: #60a5fa;
+  --color-on-primary: #0b0f14;
+  --color-primary-container: #12243f;
+  --color-on-primary-container: #93c5fd;
+  --color-primary-border: #1e3f6e;
+}
+[data-theme="dark"][data-accent="teal"] {
+  --color-primary: #2dd4bf;
+  --color-primary-fill: #2dd4bf;
+  --color-on-primary: #0b0f14;
+  --color-primary-container: #0f2f2e;
+  --color-on-primary-container: #99f6e4;
+  --color-primary-border: #145e59;
+}
+[data-theme="dark"][data-accent="amber"] {
+  --color-primary: #fbbf24;
+  --color-primary-fill: #fbbf24;
+  --color-on-primary: #0b0f14;
+  --color-primary-container: #33250b;
+  --color-on-primary-container: #fde68a;
+  --color-primary-border: #614714;
+}
+[data-theme="dark"][data-accent="rose"] {
+  --color-primary: #fb7185;
+  --color-primary-fill: #fb7185;
+  --color-on-primary: #0b0f14;
+  --color-primary-container: #3b1522;
+  --color-on-primary-container: #fecdd3;
+  --color-primary-border: #7a1c3b;
+}
+
+[data-theme="light"][data-accent="green"] {
+  --color-primary: #147a38;
+  --color-primary-fill: #147a38;
+  --color-on-primary: #ffffff;
+  --color-primary-container: #dcf5e4;
+  --color-on-primary-container: #147a38;
+  --color-primary-border: #86d9a3;
+}
+[data-theme="light"][data-accent="blue"] {
+  --color-primary: #1d4ed8;
+  --color-primary-fill: #1d4ed8;
+  --color-on-primary: #ffffff;
+  --color-primary-container: #dbeafe;
+  --color-on-primary-container: #1d4ed8;
+  --color-primary-border: #93c5fd;
+}
+[data-theme="light"][data-accent="teal"] {
+  --color-primary: #0f766e;
+  --color-primary-fill: #0f766e;
+  --color-on-primary: #ffffff;
+  --color-primary-container: #ccfbf1;
+  --color-on-primary-container: #0f766e;
+  --color-primary-border: #5eead4;
+}
+[data-theme="light"][data-accent="amber"] {
+  --color-primary: #b45309;
+  --color-primary-fill: #b45309;
+  --color-on-primary: #ffffff;
+  --color-primary-container: #fef3c7;
+  --color-on-primary-container: #92400e;
+  --color-primary-border: #fcd34d;
+}
+[data-theme="light"][data-accent="rose"] {
+  --color-primary: #be123c;
+  --color-primary-fill: #be123c;
+  --color-on-primary: #ffffff;
+  --color-primary-container: #ffe4e6;
+  --color-on-primary-container: #9f1239;
+  --color-primary-border: #fda4af;
 }
 
 @layer base {
@@ -50,21 +174,20 @@
     padding: 0;
     background-color: var(--color-bg);
     color: var(--color-on-surface);
-    font-family: "Segoe UI Variable Text", "Segoe UI", Roboto, system-ui, sans-serif;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     font-size: 14px;
     line-height: 20px;
     -webkit-font-smoothing: antialiased;
   }
 
   ::selection {
-    background: rgba(57, 211, 83, 0.28);
-    color: var(--color-on-surface);
+    background: var(--color-primary-container);
+    color: var(--color-on-primary-container);
   }
 
-  /* Material 3 for Web exposes no pointer cursor on buttons; desktop users
-     expect one, and antislop R-39 requires it for enabled controls. */
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]),
+  [role="switch"]:not(:disabled),
   a[href],
   label[for],
   input[type="checkbox"],
@@ -85,67 +208,82 @@
   }
 }
 
-/* Material 3 elevation levels, used only where the APK uses a card or sheet. */
-.m3-elev-1 {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 1px 3px 1px rgba(0, 0, 0, 0.15);
+/* Single-layer tactile panel with hairline top sheen in dark mode, zero floaty drop shadow. */
+.panel {
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  box-shadow: var(--panel-sheen);
 }
 
-.m3-elev-2 {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 2px 6px 2px rgba(0, 0, 0, 0.15);
+.panel-elevated {
+  background-color: var(--color-surface);
+  border: 1px solid var(--color-border-strong);
+  border-radius: 14px;
+  box-shadow: var(--elev-modal);
 }
 
-/*
-  Ambient background behind the home hero. Port of HomeAmbientBackground:
-  two soft radial pools tinted by the protection state, nothing else.
-*/
-.ambient-protected {
-  background:
-    radial-gradient(58% 42% at 50% 18%, rgba(57, 211, 83, 0.16), transparent 70%),
-    radial-gradient(40% 30% at 82% 8%, rgba(57, 211, 83, 0.07), transparent 70%);
+/* Tabular monospace strictly for wire tokens: timestamps, IPs, ports, record types, targets. */
+.mono-data {
+  font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
 }
 
-.ambient-idle {
-  background:
-    radial-gradient(58% 42% at 50% 18%, rgba(255, 107, 107, 0.14), transparent 70%),
-    radial-gradient(40% 30% at 82% 8%, rgba(255, 107, 107, 0.06), transparent 70%);
+.num {
+  font-variant-numeric: tabular-nums;
 }
 
-.ambient-busy {
-  background:
-    radial-gradient(58% 42% at 50% 18%, rgba(88, 166, 255, 0.14), transparent 70%),
-    radial-gradient(40% 30% at 82% 8%, rgba(88, 166, 255, 0.06), transparent 70%);
+/* Single focal-point radial tint behind the protection dial on Home (R-13). */
+.dial-backdrop-protected {
+  background: radial-gradient(
+    52% 66% at 50% 48%,
+    color-mix(in srgb, var(--color-primary) 13%, transparent),
+    transparent 74%
+  );
 }
 
-/* Power button breathing, mirrors animateFloat(tween(1500), Reverse). */
-@keyframes pulse-soft {
-  0%,
-  100% {
-    transform: scale(1);
-  }
-  50% {
-    transform: scale(1.06);
-  }
+.dial-backdrop-loopback {
+  background: radial-gradient(
+    52% 66% at 50% 48%,
+    color-mix(in srgb, var(--color-warn) 13%, transparent),
+    transparent 74%
+  );
 }
 
-.pulse-soft {
-  animation: pulse-soft 1.5s ease-in-out infinite;
+.dial-backdrop-idle {
+  background: radial-gradient(
+    52% 66% at 50% 48%,
+    color-mix(in srgb, var(--color-danger) 11%, transparent),
+    transparent 74%
+  );
+}
+
+.dial-backdrop-busy {
+  background: radial-gradient(
+    52% 66% at 50% 48%,
+    color-mix(in srgb, var(--color-info) 13%, transparent),
+    transparent 74%
+  );
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pulse-soft {
-    animation: none;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }
 
-/* Scrollbars follow the dark surface instead of the platform default. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--color-surface-high) transparent;
+  scrollbar-color: var(--color-border-strong) transparent;
 }
 
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
 }
 
 ::-webkit-scrollbar-track {
@@ -153,7 +291,7 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--color-surface-high);
+  background: var(--color-border-strong);
   border-radius: 999px;
   border: 2px solid var(--color-bg);
 }

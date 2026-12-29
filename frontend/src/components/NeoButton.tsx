@@ -7,27 +7,24 @@ interface NeoButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
   size?: ButtonSize;
   isLoading?: boolean;
-  /** Optional leading icon. M3 uses 18dp icons inside buttons. */
   icon?: React.ReactNode;
 }
 
-/*
-  Material 3 button: full corner radius, 40dp height at md, label weight 500.
-  The Android app uses filled buttons for primary actions and outlined/text for
-  secondary ones, so those are the four variants offered here.
-*/
 const SIZES: Record<ButtonSize, string> = {
-  sm: 'h-8 px-3 text-[12px] gap-1.5',
-  md: 'h-10 px-4 text-[13px] gap-2',
-  lg: 'h-12 px-5 text-[14px] gap-2',
+  sm: 'h-8 px-3 text-[12px] gap-1.5 rounded-[7px]',
+  md: 'h-9 px-3.5 text-[13px] gap-2 rounded-[8px]',
+  lg: 'h-10 px-4 text-[13px] gap-2 rounded-[8px]',
 };
 
 const VARIANTS: Record<ButtonVariant, string> = {
-  filled: 'bg-[#39d353] text-[#071a0e] hover:bg-[#4ade6b] active:bg-[#238636]',
-  tonal: 'bg-[#163822] text-[#86efac] hover:bg-[#1c4729] active:bg-[#12301c]',
-  outlined: 'bg-transparent text-[#86efac] border border-[#3d4a55] hover:bg-[#1b222b] active:bg-[#21262d]',
-  text: 'bg-transparent text-[#39d353] hover:bg-[#1b222b] active:bg-[#21262d]',
-  danger: 'bg-[#da3633] text-white hover:bg-[#e34949] active:bg-[#b62c2a]',
+  filled:
+    'bg-[var(--color-primary)] text-[var(--color-on-primary)] hover:opacity-90 active:opacity-80',
+  tonal:
+    'border border-[var(--color-primary-border)] bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)] hover:opacity-90 active:opacity-80',
+  outlined:
+    'border border-[var(--color-border-strong)] bg-[var(--color-surface)] text-[var(--color-on-surface)] hover:bg-[var(--color-surface-elevated)] active:bg-[var(--color-surface-hover)]',
+  text: 'bg-transparent text-[var(--color-on-surface-variant)] hover:bg-[var(--color-surface-elevated)] hover:text-[var(--color-on-surface)]',
+  danger: 'bg-[var(--color-danger-fill)] text-white hover:opacity-90 active:opacity-80',
 };
 
 export const NeoButton: React.FC<NeoButtonProps> = ({
@@ -44,7 +41,7 @@ export const NeoButton: React.FC<NeoButtonProps> = ({
     <button
       type="button"
       disabled={disabled || isLoading}
-      className={`inline-flex select-none items-center justify-center rounded-full font-medium tracking-[0.01em] transition-colors duration-150 disabled:cursor-not-allowed disabled:bg-[#21262d] disabled:text-[#8b949e] disabled:opacity-60 ${SIZES[size]} ${VARIANTS[variant]} ${className}`}
+      className={`inline-flex shrink-0 select-none items-center justify-center font-medium transition-[opacity,background-color,border-color,color] duration-150 disabled:cursor-not-allowed disabled:border-[var(--color-border)] disabled:bg-[var(--color-surface-elevated)] disabled:text-[var(--color-on-surface-variant)] disabled:opacity-60 ${SIZES[size]} ${VARIANTS[variant]} ${className}`}
       {...props}
     >
       {isLoading ? (

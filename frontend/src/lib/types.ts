@@ -78,6 +78,12 @@ export interface FilterList {
   lastError: string;
   description: string;
   category: string;
+  starred: boolean;
+}
+
+export interface SchedulerStatus {
+  intervalHours: number;
+  nextUpdateAt: number | null;
 }
 
 export interface CatalogRow {
@@ -122,6 +128,7 @@ export interface AppSettings {
   cacheSize: number;
   autoStart: boolean;
   systemDnsIntegrated: boolean;
+  filterUpdateIntervalHours: number;
 }
 
 export interface RewriteRule {
@@ -163,4 +170,10 @@ export interface UpdateResult {
   status: string;
   ruleCount: number;
   message: string;
+}
+
+export interface ImportSummary {
+  rulesAdded: number;
+  rewritesAdded: number;
+  subscriptionsAdded: number;
 }

@@ -8,18 +8,23 @@ Inspired by [blockads-android](https://github.com/pass-with-high-score/blockads-
 
 - **Desktop runtime**: Tauri v2 (Rust + Microsoft Edge WebView2) with system tray integration.
 - **DNS core**: Pure Rust wire-format handler (`src-tauri/src/dns/`), compact reversed-label trie with interned sources (`src-tauri/src/filter.rs`), loopback UDP/TCP listener with inline fast-path and bounded upstream worker pool.
-- **Encrypted upstream**: RFC 8484 DoH via `reqwest` + `rustls` (native system root CAs, HTTP/2), bootstrap lookup scoped to the DoH endpoint hostname, zero plaintext fallback for user queries.
-- **Persistence**: Bundled SQLite via `rusqlite` in WAL mode (`blockads.db`), batched asynchronous query log writer, single active snapshot per subscription.
-- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS with Material 3 dark tokens mirrored from `blockads-android` (documented in [`DESIGN.md`](./DESIGN.md)).
+- **Encrypted upstream**: RFC 8484 DoH via `reqwest` + `rustls` (native system root CAs, HTTP/2), bootstrap lookup scoped to the DoH endpoint hostname, `sdns://` DoH DNS stamp parsing (protocol `0x02`), and zero plaintext fallback for user queries.
+- **Persistence**: Bundled SQLite via `rusqlite` in WAL mode (`blockads.db`), batched asynchronous query log writer (50,000-row retention), single active snapshot per subscription, and idempotent schema migrations.
+- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS with WCAG AA Dark/Light/System themes, 5 accent presets, and English/Indonesian localization (documented in [`DESIGN.md`](./DESIGN.md)).
 - **Target OS**: Windows 10 / Windows 11 (64-bit x64).
 
 ## Implemented Features
 
-- **Curated filter catalog and manual HTTPS subscriptions**: AdAway, StevenBlack Unified, OISD Basic, URLhaus, Dan Pollock, and Peter Lowe, plus manual HTTPS URL preview (`! Title:`, `! Description:`, `! Homepage:`).
+- **Curated filter catalog, stars, and auto-update scheduler**: 9 curated HTTPS lists (including AdGuard DNS, EasyPrivacy, ABPVN Regional, AdAway, StevenBlack Unified, OISD Basic, URLhaus, Dan Pollock, and Peter Lowe), manual HTTPS URL preview (`! Title:`, `! Description:`, `! Homepage:`), starred favorites tab, and background refresh scheduler (`Off`, `6h`, `12h`, `24h`, `48h`).
 - **Hardened filter downloader**: HTTPS-only enforcement, embedded credential rejection, manual redirect validation (max 5 hops, blocks HTTPS-to-HTTP downgrades), SSRF protection rejecting private/loopback/link-local/CGNAT/metadata IPs (pinned to resolved IP), 25 MB response limit, HTML error-page rejection, and SHA-256 snapshot tracking with HTTP `ETag` / `Last-Modified` conditional updates.
 - **Local DNS proxy and O(1) cache**: Loopback listener on `127.0.0.1:53` (and `[::1]:53` when IPv6 loopback is available), falling back to an ephemeral port if port 53 is occupied. Bounded intrusive doubly-linked-list LRU cache partitioning by `(name, qtype, qclass, DO, CD)`, zero-TTL compliance, RFC 2308 negative caching, EDNS ECS/Cookie bypass, RFC 9520 failure damping, and a single-probe half-open circuit breaker.
-- **Rewrites and SafeSearch**: Exact/wildcard `A`, `AAAA`, and chained `CNAME` rewrites with loop detection (8-hop cap) and NODATA synthesis. SafeSearch policies for Google, Bing, DuckDuckGo, and YouTube (Yandex is marked unsupported because it requires dedicated resolvers). Explicit user rewrites take precedence over SafeSearch policies.
+- **Query logs, history, and exports**: Verdict/domain/record-type/time-range filtering, 50,000-row retention, CSV (formula-injection safe) and JSON export (up to 5,000 rows), quick per-row Block/Allow rules, and SQLite activity history up to 30 days (daily buckets above 7 days).
+- **Rewrites, SafeSearch, backup, and leak check**: Exact/wildcard `A`, `AAAA`, and chained `CNAME` rewrites with loop detection (8-hop cap) and NODATA synthesis. SafeSearch policies for Google, Bing, DuckDuckGo, and YouTube (Yandex is marked unsupported because it requires dedicated resolvers). Explicit user rewrites take precedence over SafeSearch policies. JSON backup/restore (2 MB max, HTTPS-only, preserves active Windows DNS flag) and read-only DNS leak check probing the active DoH resolver and Windows adapter DNS servers.
 - **Windows integration**: Portable mode (`portable.marker` or sibling `data/` directory with write probe) and installed mode (`%LOCALAPPDATA%\BlockAds Desktop`), per-user `HKCU` startup toggle, administrator-checked system DNS switching with static DNS backup and rollback on partial failure, and tray actions (Open, Pause protection, Quit and restore DNS).
+
+## Scope Boundaries (Android vs Desktop)
+
+Features from `blockads-android` that require Windows kernel drivers, WFP callouts, or risky system-wide Root CA installation are intentionally excluded: multi-protocol VPN/Proxy clients (WireGuard, AmneziaWG, Trojan, VLESS, VMess, Shadowsocks, Hysteria2), per-app firewall filtering, system-wide HTTPS MITM cosmetic CSS/JS scriptlets, and GeoIP traffic destination maps.
 
 ## Prerequisites
 

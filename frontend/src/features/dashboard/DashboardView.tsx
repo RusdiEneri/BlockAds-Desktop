@@ -1,33 +1,65 @@
 import { useEffect, useState } from 'react';
-import { NeoCard } from '../../components/NeoCard';
+import { ChevronRight } from 'lucide-react';
 import { NeoBadge } from '../../components/NeoBadge';
 import { NeoButton } from '../../components/NeoButton';
-import { PowerButton } from '../../components/PowerButton';
-import { ActivityChart } from '../../components/ActivityChart';
+import { PowerButton, type PowerState } from '../../components/PowerButton';
+import { MiniBarChart, RatioBar } from '../../components/ActivityChart';
+import type { NavTab } from '../../components/Sidebar';
 import { ipc, errorMessage } from '../../lib/ipc';
+import type { Dict } from '../../lib/i18n';
 import type { HistoryBucket, LiveEvent, ProtectionStatus, TelemetryStats } from '../../lib/types';
 
 interface DashboardViewProps {
   status: ProtectionStatus | null;
   telemetry: TelemetryStats | null;
   feed: LiveEvent[];
+  activeRuleCount: number;
   onToggle: (enabled: boolean) => void;
+  onNavigate: (tab: NavTab) => void;
+  onOpenLogs: (status: string) => void;
+  onRulesChanged: () => void;
   busy: boolean;
   error: string | null;
+  dict: Dict;
 }
 
-export function DashboardView({ status, telemetry, feed, onToggle, busy, error }: DashboardViewProps) {
+export function DashboardView({
+  status,
+  telemetry,
+  feed,
+  activeRuleCount,
+  onToggle,
+  onNavigate,
+  onOpenLogs,
+  onRulesChanged,
+  busy,
+  error,
+  dict,
+}: DashboardViewProps) {
   const [domain, setDomain] = useState('');
   const [probe, setProbe] = useState<string | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [streamMode, setStreamMode] = useState<'BLOCKED' | 'ALL'>('BLOCKED');
+  const [ruleNotice, setRuleNotice] = useState<string | null>(null);
+  const [ruleError, setRuleError] = useState<string | null>(null);
   const [history, setHistory] = useState<HistoryBucket[]>([]);
-  const [historyLoading, setHistoryLoading] = useState(true);
-  const [historyError, setHistoryError] = useState<string | null>(null);
 
   const armed = status?.armed ?? false;
   const running = status?.running ?? false;
   const protectedNow = status?.systemDns ?? false;
-  const state = !running ? 'off' : busy ? (armed ? 'stopping' : 'connecting') : protectedNow ? 'active' : 'off';
+  const loopbackOnly = running && armed && !protectedNow;
+
+  const powerState: PowerState = !running
+    ? 'off'
+    : busy
+      ? armed
+        ? 'stopping'
+        : 'connecting'
+      : protectedNow
+        ? 'active'
+        : loopbackOnly
+          ? 'loopback'
+          : 'off';
 
   useEffect(() => {
     if (!probeError) return;
@@ -41,21 +73,11 @@ export function DashboardView({ status, telemetry, feed, onToggle, busy, error }
       ipc
         .getHistory(24)
         .then((buckets) => {
-          if (cancelled) return;
-          setHistory(buckets);
-          setHistoryError(null);
+          if (!cancelled) setHistory(buckets);
         })
-        .catch((err) => {
-          if (cancelled) return;
-          setHistoryError(errorMessage(err));
-        })
-        .finally(() => {
-          if (!cancelled) setHistoryLoading(false);
-        });
+        .catch(() => undefined);
     };
     load();
-    // Hourly buckets only change once a minute at most; polling keeps the
-    // chart honest without hammering SQLite on every query event.
     const timer = setInterval(load, 30_000);
     return () => {
       cancelled = true;
@@ -70,7 +92,19 @@ export function DashboardView({ status, telemetry, feed, onToggle, busy, error }
       const result = await ipc.simulateQuery(domain.trim(), 'A');
       setProbe(result.verdict);
     } catch (err) {
-      setProbeError(err instanceof Error ? err.message : String(err));
+      setProbeError(errorMessage(err));
+    }
+  }
+
+  async function quickRule(targetDomain: string, action: 'BLOCK' | 'ALLOW') {
+    setRuleNotice(null);
+    setRuleError(null);
+    try {
+      await ipc.addCustomRule(targetDomain, action, 'From home feed');
+      setRuleNotice(`${targetDomain} saved as ${action.toLowerCase()}.`);
+      onRulesChanged();
+    } catch (err) {
+      setRuleError(errorMessage(err));
     }
   }
 
@@ -79,148 +113,382 @@ export function DashboardView({ status, telemetry, feed, onToggle, busy, error }
       ? 'Disconnecting'
       : 'Connecting'
     : protectedNow
-      ? 'Protected'
-      : 'Unprotected';
+      ? dict.badgeProtected
+      : loopbackOnly
+        ? dict.badgeLoopback
+        : dict.badgeUnprotected;
 
-  const headlineColor = busy ? '#ff9800' : protectedNow ? '#39d353' : '#ff6b6b';
+  const headlineColor = busy
+    ? 'var(--color-info)'
+    : protectedNow
+      ? 'var(--color-primary)'
+      : loopbackOnly
+        ? 'var(--color-warn)'
+        : 'var(--color-danger)';
 
-  const ambient = busy ? 'ambient-busy' : protectedNow ? 'ambient-protected' : 'ambient-idle';
+  const dialBackdrop = busy
+    ? 'dial-backdrop-busy'
+    : protectedNow
+      ? 'dial-backdrop-protected'
+      : loopbackOnly
+        ? 'dial-backdrop-loopback'
+        : 'dial-backdrop-idle';
 
-  const blocked = feed.filter((entry) => entry.status === 'BLOCKED').slice(0, 6);
+  const totalSeries = history.map((b) => b.total);
+  const blockedSeries = history.map((b) => b.blocked);
+  const blockRate = telemetry?.blockedPercent ?? 0;
+  const totalAnswers = telemetry?.totalAnswers ?? 0;
+  const totalBlocked = telemetry?.totalBlocked ?? 0;
+  const dohHost = extractHost(status?.upstreamUrl);
+  const listenPort = status?.listenAddr?.split(':')[1] ?? 'off';
+  const streamRows =
+    streamMode === 'BLOCKED'
+      ? feed.filter((entry) => entry.status === 'BLOCKED').slice(0, 8)
+      : feed.slice(0, 8);
 
   return (
     <div className="flex flex-col gap-4">
       {error ? (
-        <div role="alert" className="rounded-xl bg-[#3f1518] px-4 py-3 text-[13px] text-[#fca5a5]">
+        <div
+          role="alert"
+          className="rounded-[10px] border border-[var(--color-error-border)] bg-[var(--color-error-container)] px-4 py-3 text-[13px] text-[var(--color-on-error-container)]"
+        >
           {error}
         </div>
       ) : null}
 
-      <NeoCard noPadding className={`${ambient} px-6 pb-6 pt-6`}>
-        <div className="flex flex-col items-center text-center">
-          <h2 className="text-[28px] font-bold leading-9" style={{ color: headlineColor }}>
-            {headline}
-          </h2>
-          <p className="mt-2 max-w-[420px] text-[14px] leading-5 text-[#8b949e]">{status?.message ?? 'Reading engine state.'}</p>
-
-          <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-            <NeoBadge tone={status?.systemDns ? 'active' : 'neutral'}>
-              {status?.systemDns ? 'System DNS routed' : 'Loopback only'}
-            </NeoBadge>
-            <NeoBadge tone="neutral">{status?.listenAddr ?? 'no listener'}</NeoBadge>
-          </div>
-
-          <div className="mt-4 mb-2 flex h-[198px] items-center justify-center">
-            <PowerButton
-              state={state}
-              onClick={() => onToggle(!armed)}
-              disabled={busy}
-              label={armed ? 'Disconnect protection' : 'Connect protection'}
-            />
-          </div>
-
-          <p className="text-[12px] leading-4 text-[#8b949e]">
-            {protectedNow ? 'Every app follows the filter index.' : 'Windows keeps its current DNS servers.'}
-          </p>
-        </div>
-      </NeoCard>
-
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <StatCard label="Blocked" value={formatCount(telemetry?.totalBlocked ?? 0)} tone="#fca5a5" />
-        <StatCard label="Queries" value={formatCount(telemetry?.totalAnswers ?? 0)} />
-        <StatCard
-          label="Cache hit"
-          value={`${(telemetry?.cacheHitRate ?? 0).toFixed(0)}%`}
-          hint={`${telemetry?.cachedEntries ?? 0} entries`}
-        />
-        <StatCard label="Uptime" value={formatUptime(telemetry?.uptimeSeconds ?? 0)} />
-      </div>
-
-      <NeoCard title="Activity, last 24 hours" subtitle="Hourly query volume from the local log, blocked shown in red">
-        <ActivityChart buckets={history} loading={historyLoading} error={historyError} />
-      </NeoCard>
-
+      {/* Asymmetric desktop command layout: Instrument Stage + Live Stream */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.15fr_1fr]">
-        <NeoCard
-          title="Recent blocked"
-          subtitle={blocked.length ? 'Latest hits from the live index' : undefined}
-          headerAction={<NeoBadge tone={armed ? 'active' : 'neutral'}>{armed ? 'Live' : 'Paused'}</NeoBadge>}
-        >
-          {blocked.length === 0 ? (
-            <p className="py-8 text-center text-[13px] text-[#8b949e]">
-              {armed
-                ? 'Nothing blocked yet. Open a page with ads and it will appear here.'
-                : 'Protection is off, so no queries are being filtered.'}
-            </p>
-          ) : (
-            <ul className="-mx-1">
-              {blocked.map((entry, index) => (
-                <li
-                  key={entry.id}
-                  className="flex items-center gap-3 rounded-lg px-1 py-2"
+        <div className="flex flex-col gap-4">
+          {/* Primary instrument panel with tick-ring dial and 4-stage live pipeline strip */}
+          <section className="panel overflow-hidden">
+            <div
+              className={`flex flex-col items-center px-6 pt-6 pb-5 text-center sm:flex-row sm:items-center sm:justify-between sm:gap-6 sm:text-left ${dialBackdrop}`}
+            >
+              <div className="min-w-0 flex-1">
+                <p className="text-[12px] font-medium text-[var(--color-on-surface-variant)]">
+                  Protection state
+                </p>
+                <h2
+                  className="mt-1 text-[34px] font-bold leading-[1.08] tracking-[-0.025em]"
+                  style={{ color: headlineColor }}
                 >
-                  <span className="w-5 text-[12px] font-bold text-[#8b949e]">{index + 1}</span>
-                  <span className="min-w-0 flex-1 truncate text-[13px] text-[#f0f6fc]" title={entry.domain}>
-                    {entry.domain}
-                  </span>
-                  <span className="text-[11px] text-[#8b949e]">{entry.queryType}</span>
-                </li>
-              ))}
+                  {headline}
+                </h2>
+                <p className="mt-2 max-w-[340px] text-[13px] leading-5 text-[var(--color-on-surface-variant)]">
+                  {status?.message ?? 'Reading engine state.'}
+                </p>
+
+                <div className="mt-4 flex flex-wrap justify-center gap-2 sm:justify-start">
+                  <NeoButton
+                    variant={armed ? 'outlined' : 'filled'}
+                    disabled={busy}
+                    onClick={() => onToggle(!armed)}
+                  >
+                    {armed ? 'Pause protection' : 'Enable protection'}
+                  </NeoButton>
+                  <NeoButton variant="text" onClick={() => onNavigate('diagnostics')}>
+                    Inspect stats
+                  </NeoButton>
+                </div>
+              </div>
+
+              <div className="mt-4 shrink-0 sm:mt-0">
+                <PowerButton
+                  state={powerState}
+                  onClick={() => onToggle(!armed)}
+                  disabled={busy}
+                  blockRate={blockRate}
+                  label={armed ? 'Disconnect protection' : 'Connect protection'}
+                />
+              </div>
+            </div>
+
+            {/* Live 4-stage DNS pipeline strip separated strictly by 1px hairlines */}
+            <div className="grid grid-cols-2 divide-x divide-y divide-[var(--color-border)] border-t border-[var(--color-border)] sm:grid-cols-4 sm:divide-y-0">
+              <PipelineStage
+                label="Listener"
+                value={running ? `127.0.0.1:${listenPort}` : 'Off'}
+                hint={running ? 'UDP / TCP' : 'Stopped'}
+                onClick={() => onNavigate('settings')}
+              />
+              <PipelineStage
+                label="Rules"
+                value={formatCount(activeRuleCount)}
+                hint="Active index"
+                onClick={() => onNavigate('filters')}
+              />
+              <PipelineStage
+                label="Cache"
+                value={`${(telemetry?.cacheHitRate ?? 0).toFixed(0)}%`}
+                hint={`${telemetry?.cachedEntries ?? 0} entries`}
+                onClick={() => onNavigate('diagnostics')}
+              />
+              <PipelineStage
+                label="DoH"
+                value={dohHost || 'Unset'}
+                hint={
+                  telemetry?.upstreamLatencyMs
+                    ? `${telemetry.upstreamLatencyMs} ms RTT`
+                    : 'No RTT yet'
+                }
+                onClick={() => onNavigate('settings')}
+              />
+            </div>
+          </section>
+
+          {/* Single divided KPI ledger replacing repeated boxed stat cards */}
+          <section className="panel overflow-hidden">
+            <div className="grid grid-cols-1 divide-y divide-[var(--color-border)] sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+              <button
+                type="button"
+                onClick={() => onOpenLogs('ALL')}
+                className="group flex items-end justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-[var(--color-surface-elevated)]"
+              >
+                <div>
+                  <p className="text-[12px] text-[var(--color-on-surface-variant)]">
+                    {dict.totalQueries}
+                  </p>
+                  <p className="num mt-1 text-[28px] font-bold leading-8 tracking-[-0.02em] text-[var(--color-on-surface)]">
+                    {formatCount(totalAnswers)}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <MiniBarChart values={totalSeries} color="var(--color-info)" />
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="h-4 w-4 text-[var(--color-on-surface-variant)] transition-transform group-hover:translate-x-0.5"
+                  />
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onOpenLogs('BLOCKED')}
+                className="group flex items-end justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-[var(--color-surface-elevated)]"
+              >
+                <div>
+                  <p className="text-[12px] text-[var(--color-on-surface-variant)]">
+                    {dict.blocked}
+                  </p>
+                  <p className="num mt-1 text-[28px] font-bold leading-8 tracking-[-0.02em] text-[var(--color-danger)]">
+                    {formatCount(totalBlocked)}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <MiniBarChart values={blockedSeries} color="var(--color-danger)" />
+                  <ChevronRight
+                    aria-hidden="true"
+                    className="h-4 w-4 text-[var(--color-on-surface-variant)] transition-transform group-hover:translate-x-0.5"
+                  />
+                </div>
+              </button>
+            </div>
+
+            <div className="border-t border-[var(--color-border)] px-5 py-4">
+              <div className="mb-2 flex items-baseline justify-between gap-2">
+                <span className="text-[12px] text-[var(--color-on-surface-variant)]">
+                  {dict.blockRate}
+                </span>
+                <span className="num text-[14px] font-semibold text-[var(--color-on-surface)]">
+                  {blockRate.toFixed(1)}%
+                </span>
+              </div>
+              <RatioBar blocked={totalBlocked} total={totalAnswers} height={7} />
+              <div className="mono-data mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-[var(--color-on-surface-variant)]">
+                <span>Uptime {formatUptime(telemetry?.uptimeSeconds ?? 0)}</span>
+                <span>{telemetry ? `${telemetry.memoryMb.toFixed(1)} MB RAM` : 'RAM --'}</span>
+                <span>Peak {(telemetry?.peakQueriesPerSec ?? 0).toFixed(1)} q/s</span>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        {/* Right column: Instant domain probe + hairline-divided live query stream */}
+        <section className="panel flex min-h-[420px] flex-col overflow-hidden">
+          <div className="border-b border-[var(--color-border)] px-5 py-3.5">
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                void runProbe();
+              }}
+              className="flex flex-col gap-2"
+            >
+              <label
+                htmlFor="probe"
+                className="text-[12px] font-medium text-[var(--color-on-surface-variant)]"
+              >
+                {dict.testDomain}
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="probe"
+                  value={domain}
+                  onChange={(event) => setDomain(event.target.value)}
+                  placeholder="doubleclick.net"
+                  className="mono-data h-9 min-w-0 flex-1 rounded-[8px] border border-[var(--color-border-strong)] bg-[var(--color-bg)] px-3 text-[13px] text-[var(--color-on-surface)] outline-none placeholder:font-sans placeholder:text-[var(--color-on-surface-variant)] focus:border-[var(--color-primary)]"
+                />
+                <NeoButton type="submit" variant="tonal" size="md" disabled={!domain.trim()}>
+                  {dict.check}
+                </NeoButton>
+              </div>
+              {probe ? (
+                <p className="rounded-[7px] border border-[var(--color-ok-border)] bg-[var(--color-ok-container)] px-3 py-1.5 text-[12px] text-[var(--color-on-ok-container)]">
+                  {probe}
+                </p>
+              ) : null}
+              {probeError ? (
+                <p
+                  role="alert"
+                  className="rounded-[7px] border border-[var(--color-error-border)] bg-[var(--color-error-container)] px-3 py-1.5 text-[12px] text-[var(--color-on-error-container)]"
+                >
+                  {probeError}
+                </p>
+              ) : null}
+            </form>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 border-b border-[var(--color-border)] px-5 py-2.5">
+            <div className="flex items-center gap-1 rounded-[7px] border border-[var(--color-border)] bg-[var(--color-bg)] p-0.5">
+              {(['BLOCKED', 'ALL'] as const).map((mode) => {
+                const active = streamMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setStreamMode(mode)}
+                    className={`rounded-[5px] px-2.5 py-1 text-[12px] font-medium transition-colors ${
+                      active
+                        ? 'bg-[var(--color-surface-elevated)] text-[var(--color-on-surface)]'
+                        : 'text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)]'
+                    }`}
+                  >
+                    {mode === 'BLOCKED' ? dict.recentBlocked : 'All live'}
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onOpenLogs(streamMode)}
+              className="text-[12px] font-medium text-[var(--color-primary)] hover:underline"
+            >
+              {dict.viewAll}
+            </button>
+          </div>
+
+          {ruleNotice ? (
+            <p className="border-b border-[var(--color-border)] bg-[var(--color-ok-container)] px-5 py-2 text-[12px] text-[var(--color-on-ok-container)]">
+              {ruleNotice}
+            </p>
+          ) : null}
+          {ruleError ? (
+            <p
+              role="alert"
+              className="border-b border-[var(--color-border)] bg-[var(--color-error-container)] px-5 py-2 text-[12px] text-[var(--color-on-error-container)]"
+            >
+              {ruleError}
+            </p>
+          ) : null}
+
+          {streamRows.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center px-6 py-12 text-center">
+              <p className="text-[13px] font-medium text-[var(--color-on-surface)]">
+                {armed ? 'Waiting for matching queries' : 'Protection is paused'}
+              </p>
+              <p className="mt-1 max-w-[300px] text-[12px] leading-5 text-[var(--color-on-surface-variant)]">
+                {armed
+                  ? 'Requests hitting the loopback listener will stream here in real time.'
+                  : 'Enable protection above to start filtering and streaming queries.'}
+              </p>
+            </div>
+          ) : (
+            <ul className="flex-1 divide-y divide-[var(--color-border)] overflow-y-auto">
+              {streamRows.map((entry) => {
+                const isBlocked = entry.status === 'BLOCKED';
+                const isFailed = entry.status === 'FAILED';
+                return (
+                  <li
+                    key={entry.id}
+                    className="flex items-center justify-between gap-3 px-5 py-2.5 transition-colors hover:bg-[var(--color-surface-elevated)]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className="mono-data truncate text-[12.5px] font-medium text-[var(--color-on-surface)]"
+                        title={entry.domain}
+                      >
+                        {entry.domain}
+                      </p>
+                      <p className="mono-data mt-0.5 text-[11px] text-[var(--color-on-surface-variant)]">
+                        {entry.time} · {entry.queryType}
+                        {entry.status === 'ALLOWED' ? ` · ${entry.latencyMs}ms` : ''}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <NeoBadge tone={isBlocked ? 'blocked' : isFailed ? 'warn' : 'active'}>
+                        {isBlocked ? 'Blocked' : isFailed ? 'Failed' : 'Allowed'}
+                      </NeoBadge>
+                      <button
+                        type="button"
+                        onClick={() => void quickRule(entry.domain, isBlocked ? 'ALLOW' : 'BLOCK')}
+                        className="rounded-[5px] border border-[var(--color-border-strong)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-on-surface-variant)] transition-colors hover:border-[var(--color-outline)] hover:text-[var(--color-on-surface)]"
+                      >
+                        {isBlocked ? dict.allowAction : dict.blockAction}
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           )}
-        </NeoCard>
-
-        <NeoCard title="Test a domain" subtitle="Ask the local index for its verdict">
-          <form
-            onSubmit={(event) => {
-              event.preventDefault();
-              void runProbe();
-            }}
-            className="flex flex-col gap-3"
-          >
-            <label htmlFor="probe" className="text-[12px] text-[#8b949e]">
-              Domain
-            </label>
-            <div className="flex gap-2">
-              <input
-                id="probe"
-                value={domain}
-                onChange={(event) => setDomain(event.target.value)}
-                placeholder="doubleclick.net"
-                className="min-w-0 flex-1 rounded-xl border border-[#30363d] bg-[#0d1117] px-3 py-2 text-[13px] text-[#f0f6fc] outline-none placeholder:text-[#8b949e] focus:border-[#39d353]"
-              />
-              <NeoButton type="submit" variant="tonal" disabled={!domain.trim()}>
-                Check
-              </NeoButton>
-            </div>
-            {probe ? (
-              <p className="rounded-xl bg-[#163822] px-3 py-2 text-[12px] text-[#86efac]">{probe}</p>
-            ) : null}
-            {probeError ? (
-              <p className="rounded-xl bg-[#3f1518] px-3 py-2 text-[12px] text-[#fca5a5]">{probeError}</p>
-            ) : null}
-          </form>
-        </NeoCard>
+        </section>
       </div>
     </div>
   );
 }
 
-function StatCard({ label, value, hint, tone }: { label: string; value: string; hint?: string; tone?: string }) {
+function PipelineStage({
+  label,
+  value,
+  hint,
+  onClick,
+}: {
+  label: string;
+  value: string;
+  hint: string;
+  onClick: () => void;
+}) {
   return (
-    <NeoCard noPadding className="px-4 py-3">
-      <p className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#8b949e]">{label}</p>
-      <p className="mt-1 text-[22px] font-bold leading-7" style={{ color: tone ?? '#f0f6fc' }}>
+    <button
+      type="button"
+      onClick={onClick}
+      className="flex min-w-0 flex-col items-start px-4 py-3 text-left transition-colors hover:bg-[var(--color-surface-elevated)]"
+    >
+      <span className="text-[11px] text-[var(--color-on-surface-variant)]">{label}</span>
+      <span className="mono-data mt-0.5 w-full truncate text-[13px] font-semibold text-[var(--color-on-surface)]">
         {value}
-      </p>
-      {hint ? <p className="text-[11px] text-[#8b949e]">{hint}</p> : null}
-    </NeoCard>
+      </span>
+      <span className="mono-data mt-0.5 truncate text-[11px] text-[var(--color-on-surface-variant)]">
+        {hint}
+      </span>
+    </button>
   );
+}
+
+function extractHost(url?: string): string {
+  if (!url) return '';
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
+  }
 }
 
 function formatCount(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
   return String(value);
 }
 

@@ -88,6 +88,40 @@ pub const CATALOG: &[CatalogItem] = &[
         maintainer: "Peter Lowe",
         license: "Free for personal use",
     },
+    CatalogItem {
+        id: "adguard-dns",
+        name: "AdGuard DNS Filter",
+        description: "Comprehensive ad, tracker and mobile telemetry rules in Adblock DNS syntax.",
+        category: "Advertising",
+        source_url: "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
+        format: "adblock",
+        homepage: "https://adguard.com/en/adguard-dns/overview.html",
+        maintainer: "AdGuard",
+        license: "GPLv3",
+    },
+    CatalogItem {
+        id: "easyprivacy",
+        name: "EasyPrivacy (Firebog)",
+        description: "Tracker and analytics domains curated from EasyPrivacy for DNS blocking.",
+        category: "Tracking",
+        source_url: "https://v.firebog.net/hosts/Easyprivacy.txt",
+        format: "domains",
+        homepage: "https://easylist.to/",
+        maintainer: "EasyList / Firebog",
+        license: "GPLv3 / CC BY-SA 3.0",
+    },
+    CatalogItem {
+        id: "abpvn",
+        name: "ABPVN",
+        description:
+            "Regional advertising and tracker filter list maintained for Vietnamese sites.",
+        category: "Regional",
+        source_url: "https://abpvn.com/android/abpvn.txt",
+        format: "adblock",
+        homepage: "https://abpvn.com/",
+        maintainer: "ABPVN",
+        license: "Free",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize)]

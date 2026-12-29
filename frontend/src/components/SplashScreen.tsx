@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, RefreshCw, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { BrandLogo } from './BrandLogo';
 
 interface SplashScreenProps {
   version?: string;
@@ -17,7 +18,13 @@ const STAGES = [
   'Warming the DoH client',
 ];
 
-export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.1', isReady, error, onRetry, onDismiss }) => {
+export const SplashScreen: React.FC<SplashScreenProps> = ({
+  version = '0.6.0',
+  isReady,
+  error,
+  onRetry,
+  onDismiss,
+}) => {
   const [stage, setStage] = useState(0);
   const [fading, setFading] = useState(false);
 
@@ -29,8 +36,8 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.1', i
 
   useEffect(() => {
     if (!isReady || error) return;
-    const fade = setTimeout(() => setFading(true), 380);
-    const dismiss = setTimeout(onDismiss, 700);
+    const fade = setTimeout(() => setFading(true), 280);
+    const dismiss = setTimeout(onDismiss, 540);
     return () => {
       clearTimeout(fade);
       clearTimeout(dismiss);
@@ -42,27 +49,29 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.1', i
       role="dialog"
       aria-modal="true"
       aria-label="Starting BlockAds Desktop"
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-[#0d1117] transition-opacity duration-300 ${
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-[var(--color-bg)] transition-opacity duration-200 ${
         fading ? 'opacity-0' : 'opacity-100'
       }`}
     >
-      <div className="w-[380px] rounded-2xl bg-[#161b22] p-6 m3-elev-2">
+      <div className="panel-elevated w-[380px] p-6">
         <div className="flex items-center gap-3">
-          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-[#163822]">
-            <ShieldCheck aria-hidden="true" className={`h-6 w-6 ${error ? 'text-[#ff6b6b]' : 'text-[#39d353]'}`} />
-          </span>
+          <BrandLogo className="h-11 w-11 shrink-0" />
           <div>
-            <p className="text-[20px] font-semibold leading-6">BlockAds</p>
-            <p className="text-[12px] leading-4 text-[#8b949e]">Desktop {version}</p>
+            <p className="text-[18px] font-semibold leading-6 tracking-[-0.015em] text-[var(--color-on-surface)]">
+              BlockAds Desktop
+            </p>
+            <p className="mono-data text-[12px] leading-4 text-[var(--color-on-surface-variant)]">
+              v{version}
+            </p>
           </div>
         </div>
 
-        <div className="mt-5 h-1 w-full overflow-hidden rounded-full bg-[#21262d]">
+        <div className="mt-5 h-1.5 w-full overflow-hidden rounded-[3px] bg-[var(--color-surface-elevated)]">
           <div
-            className="h-full rounded-full transition-[width] duration-300"
+            className="h-full transition-[width] duration-300"
             style={{
               width: error ? '100%' : isReady ? '100%' : `${20 + stage * 16}%`,
-              backgroundColor: error ? '#ff6b6b' : '#39d353',
+              backgroundColor: error ? 'var(--color-danger)' : 'var(--color-primary)',
             }}
           />
         </div>
@@ -70,22 +79,31 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ version = '0.5.1', i
         <p
           className="mt-3 text-[12px] leading-4"
           role="status"
-          style={{ color: error ? '#fca5a5' : isReady ? '#86efac' : '#8b949e' }}
+          style={{
+            color: error
+              ? 'var(--color-on-error-container)'
+              : isReady
+                ? 'var(--color-on-primary-container)'
+                : 'var(--color-on-surface-variant)',
+          }}
         >
           {error ? 'Engine start failed' : isReady ? 'Ready' : `${STAGES[stage]}...`}
         </p>
 
         {error ? (
           <div className="mt-4 flex flex-col gap-3">
-            <p className="flex items-start gap-2 rounded-xl bg-[#3f1518] p-3 text-[12px] leading-5 text-[#f0f6fc]">
-              <AlertTriangle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-[#ff6b6b]" />
+            <p className="flex items-start gap-2 rounded-lg border border-[var(--color-error-border)] bg-[var(--color-error-container)] p-3 text-[12px] leading-5 text-[var(--color-on-error-container)]">
+              <AlertTriangle
+                aria-hidden="true"
+                className="mt-0.5 h-4 w-4 shrink-0 text-[var(--color-danger)]"
+              />
               {error}
             </p>
             {onRetry ? (
               <button
                 type="button"
                 onClick={onRetry}
-                className="inline-flex h-10 items-center justify-center gap-2 rounded-full bg-[#39d353] px-4 text-[13px] font-medium text-[#071a0e] hover:bg-[#4ade6b] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#39d353]"
+                className="inline-flex h-9 items-center justify-center gap-2 rounded-[8px] bg-[var(--color-primary)] px-4 text-[13px] font-semibold text-[var(--color-on-primary)] hover:opacity-90"
               >
                 <RefreshCw aria-hidden="true" className="h-4 w-4" />
                 Retry

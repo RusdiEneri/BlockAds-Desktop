@@ -100,6 +100,9 @@ pub fn validate_doh_url(raw: &str) -> std::result::Result<String, String> {
     if parsed.scheme() != "https" {
         return Err("DoH URL must use the https:// scheme.".into());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("DoH URL must not contain embedded credentials.".into());
+    }
     if parsed.host_str().unwrap_or("").is_empty() {
         return Err("DoH URL must contain a host name.".into());
     }
@@ -107,6 +110,133 @@ pub fn validate_doh_url(raw: &str) -> std::result::Result<String, String> {
         return Err("DoH URL should point at a query path such as /dns-query.".into());
     }
     Ok(trimmed.to_string())
+}
+
+fn decode_base64url(input: &str) -> std::result::Result<Vec<u8>, String> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    if clean.is_empty() {
+        return Err("DNS stamp payload is empty.".into());
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'-' | b'+' => Some(62),
+            b'_' | b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for byte in clean {
+        let v = val(byte).ok_or_else(|| "Invalid base64url character in DNS stamp.".to_string())?;
+        buf = (buf << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn read_lp<'a>(bytes: &'a [u8], pos: &mut usize) -> std::result::Result<&'a [u8], String> {
+    let len = *bytes
+        .get(*pos)
+        .ok_or_else(|| "Truncated DNS stamp.".to_string())? as usize;
+    *pos += 1;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| "Invalid DNS stamp length.".to_string())?;
+    let slice = bytes
+        .get(*pos..end)
+        .ok_or_else(|| "Truncated DNS stamp field.".to_string())?;
+    *pos = end;
+    Ok(slice)
+}
+
+/// Parse a DNSCrypt v2 DoH DNS Stamp (`sdns://...`, protocol byte `0x02`) into
+/// `(doh_url, optional_bootstrap_ip)`.
+pub fn parse_doh_stamp(raw: &str) -> std::result::Result<(String, Option<String>), String> {
+    let encoded = raw
+        .trim()
+        .strip_prefix("sdns://")
+        .ok_or_else(|| "DNS stamp must start with sdns://.".to_string())?;
+    let bytes = decode_base64url(encoded)?;
+    if bytes.len() < 10 {
+        return Err("DNS stamp is too short.".into());
+    }
+    if bytes[0] != 0x02 {
+        return Err("Only DoH (protocol 0x02) sdns:// stamps are supported.".into());
+    }
+    let mut pos = 9usize; // 1 byte protocol + 8 bytes properties (LE u64)
+    let addr_raw =
+        std::str::from_utf8(read_lp(&bytes, &mut pos)?).map_err(|_| "Invalid stamp address.")?;
+
+    // Skip one or more length-prefixed hashes (MSB 0x80 signals another hash follows).
+    loop {
+        let len = *bytes
+            .get(pos)
+            .ok_or_else(|| "Truncated DNS stamp hash list.".to_string())?;
+        pos += 1;
+        let actual = (len & 0x7F) as usize;
+        pos = pos
+            .checked_add(actual)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| "Truncated DNS stamp hash bytes.".to_string())?;
+        if len & 0x80 == 0 {
+            break;
+        }
+    }
+
+    let host_raw =
+        std::str::from_utf8(read_lp(&bytes, &mut pos)?).map_err(|_| "Invalid stamp hostname.")?;
+    let path_raw =
+        std::str::from_utf8(read_lp(&bytes, &mut pos)?).map_err(|_| "Invalid stamp path.")?;
+
+    let host = host_raw.trim();
+    if host.is_empty() {
+        return Err("DoH DNS stamp is missing a hostname.".into());
+    }
+    let path = if path_raw.trim().is_empty() {
+        "/dns-query".to_string()
+    } else if path_raw.starts_with('/') {
+        path_raw.to_string()
+    } else {
+        format!("/{path_raw}")
+    };
+    let url = validate_doh_url(&format!("https://{host}{path}"))?;
+
+    let bootstrap = if addr_raw.trim().is_empty() {
+        None
+    } else if let Ok(sock) = addr_raw.trim().parse::<std::net::SocketAddr>() {
+        Some(sock.ip().to_string())
+    } else if let Ok(ip) = addr_raw
+        .trim()
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+    {
+        Some(ip.to_string())
+    } else {
+        None
+    };
+
+    Ok((url, bootstrap))
+}
+
+/// Accept either a plain `https://` DoH URL or an `sdns://` DoH stamp.
+pub fn resolve_doh_input(raw: &str) -> std::result::Result<(String, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("sdns://") {
+        parse_doh_stamp(trimmed)
+    } else {
+        Ok((validate_doh_url(trimmed)?, None))
+    }
 }
 
 /// Human readable byte size, used by the filter list rows.
@@ -151,5 +281,37 @@ mod tests {
         assert!(validate_doh_url("http://dns.example/dns-query").is_err());
         assert!(validate_doh_url("https://dns.example/").is_err());
         assert!(validate_doh_url("https://dns.example/dns-query").is_ok());
+    }
+
+    #[test]
+    fn parses_doh_dns_stamp_and_rejects_other_protocols() {
+        // Construct a valid protocol-0x02 DoH stamp: addr=1.1.1.1, no hash, host=dns.example, path=/dns-query
+        let mut raw = vec![0x02];
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        for part in ["1.1.1.1", "", "dns.example", "/dns-query"] {
+            raw.push(part.len() as u8);
+            raw.extend_from_slice(part.as_bytes());
+        }
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut b64 = String::new();
+        let mut acc: u32 = 0;
+        let mut bits = 0;
+        for b in raw {
+            acc = (acc << 8) | (b as u32);
+            bits += 8;
+            while bits >= 6 {
+                bits -= 6;
+                b64.push(ALPHABET[((acc >> bits) & 0x3F) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            b64.push(ALPHABET[((acc << (6 - bits)) & 0x3F) as usize] as char);
+        }
+        let stamp = format!("sdns://{b64}");
+        let (url, bootstrap) = parse_doh_stamp(&stamp).expect("valid DoH stamp");
+        assert_eq!(url, "https://dns.example/dns-query");
+        assert_eq!(bootstrap.as_deref(), Some("1.1.1.1"));
+
+        assert!(parse_doh_stamp("sdns://AQ").is_err());
     }
 }

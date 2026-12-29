@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::catalog::{self, CatalogItem, Preview, SafeSearchProvider};
@@ -42,6 +42,7 @@ pub struct AppState {
     listener: Mutex<Option<Listener>>,
     listener_v6: Mutex<Option<Listener>>,
     loop_running: Arc<AtomicBool>,
+    next_update_at: Arc<Mutex<Option<i64>>>,
     peak_qps: AtomicU64,
     qps_snapshot: Mutex<(u64, f64)>,
 }
@@ -126,6 +127,7 @@ pub struct FilterList {
     pub last_error: String,
     pub description: String,
     pub category: String,
+    pub starred: bool,
 }
 
 impl From<&Subscription> for FilterList {
@@ -148,8 +150,41 @@ impl From<&Subscription> for FilterList {
             last_error: sub.last_error.clone(),
             description: sub.description.clone(),
             category: sub.category.clone(),
+            starred: sub.starred,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerStatus {
+    pub interval_hours: i64,
+    pub next_update_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupSubscription {
+    name: String,
+    source_url: String,
+    enabled: bool,
+    format: String,
+    description: String,
+    category: String,
+    #[serde(default)]
+    starred: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupPayload {
+    version: u32,
+    exported_at: String,
+    settings: Settings,
+    custom_rules: Vec<CustomRule>,
+    rewrites: Vec<Rule>,
+    safe_search: Vec<String>,
+    subscriptions: Vec<BackupSubscription>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -207,6 +242,12 @@ impl AppState {
         let engine = Arc::new(Resolver::new(settings.cache_size.max(64) as usize));
         engine.set_cache_enabled(settings.cache_enabled);
 
+        let initial_interval = settings.filter_update_interval_hours;
+        let initial_next = if initial_interval > 0 {
+            Some(util::unix_now() + initial_interval * 3600)
+        } else {
+            None
+        };
         let state = Self {
             core: RwLock::new(Core {
                 settings,
@@ -226,6 +267,7 @@ impl AppState {
             listener: Mutex::new(None),
             listener_v6: Mutex::new(None),
             loop_running: Arc::new(AtomicBool::new(true)),
+            next_update_at: Arc::new(Mutex::new(initial_next)),
             peak_qps: AtomicU64::new(0),
             qps_snapshot: Mutex::new((0, 0.0)),
         };
@@ -804,12 +846,70 @@ pub fn get_query_log(
     state: State<'_, Arc<AppState>>,
     domain: String,
     status: String,
+    query_type: Option<String>,
+    hours: Option<i64>,
     limit: i64,
     offset: i64,
 ) -> Result<serde_json::Value, String> {
     let db = state.db.lock();
-    let (entries, total) = db.query_log(&domain, &status, limit.clamp(1, 500), offset.max(0))?;
+    let (entries, total) = db.query_log(
+        &domain,
+        &status,
+        query_type.as_deref().unwrap_or("ALL"),
+        hours,
+        limit.clamp(1, 500),
+        offset.max(0),
+    )?;
     Ok(serde_json::json!({ "entries": entries, "total": total }))
+}
+
+fn csv_cell(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    let neutralized = if trimmed.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
+    };
+    let escaped = neutralized.replace('"', "\"\"");
+    format!("\"{escaped}\"")
+}
+
+#[tauri::command]
+pub fn export_query_log(
+    state: State<'_, Arc<AppState>>,
+    domain: String,
+    status: String,
+    query_type: Option<String>,
+    hours: Option<i64>,
+    format: String,
+) -> Result<String, String> {
+    let (entries, _) = state.db.lock().query_log(
+        &domain,
+        &status,
+        query_type.as_deref().unwrap_or("ALL"),
+        hours,
+        5_000,
+        0,
+    )?;
+    if format.eq_ignore_ascii_case("json") {
+        return serde_json::to_string_pretty(&entries).map_err(|e| e.to_string());
+    }
+    let mut out =
+        String::from("timestamp,domain,query_type,status,latency_ms,client_ip,rule,reason\n");
+    for entry in entries {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\n",
+            csv_cell(&entry.timestamp),
+            csv_cell(&entry.domain),
+            csv_cell(&entry.query_type),
+            csv_cell(&entry.status),
+            entry.upstream_latency_ms,
+            csv_cell(&entry.client_ip),
+            csv_cell(&entry.filter_rule),
+            csv_cell(&entry.reason),
+        ));
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -1014,6 +1114,7 @@ pub fn add_filter_subscription(
         } else {
             catalog::sanitize(&category, 40)
         },
+        starred: false,
     };
     state.db.lock().insert_subscription(&subscription)?;
     state.core.write().subscriptions.push(subscription.clone());
@@ -1117,6 +1218,64 @@ pub fn get_settings(state: State<'_, Arc<AppState>>) -> Settings {
 }
 
 #[tauri::command]
+pub fn toggle_filter_star(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    starred: bool,
+) -> Result<Vec<FilterList>, String> {
+    state.db.lock().update_subscription_state(
+        &id,
+        storage::SubscriptionPatch {
+            starred: Some(starred),
+            ..Default::default()
+        },
+    )?;
+    {
+        let mut core = state.core.write();
+        for sub in core.subscriptions.iter_mut() {
+            if sub.id == id {
+                sub.starred = starred;
+            }
+        }
+        core.subscriptions
+            .sort_by(|a, b| b.starred.cmp(&a.starred).then_with(|| a.name.cmp(&b.name)));
+    }
+    Ok(get_filter_lists(state))
+}
+
+#[tauri::command]
+pub fn get_scheduler_status(state: State<'_, Arc<AppState>>) -> SchedulerStatus {
+    SchedulerStatus {
+        interval_hours: state.core.read().settings.filter_update_interval_hours,
+        next_update_at: *state.next_update_at.lock(),
+    }
+}
+
+#[tauri::command]
+pub fn set_filter_update_interval(
+    state: State<'_, Arc<AppState>>,
+    hours: i64,
+) -> Result<SchedulerStatus, String> {
+    if !matches!(hours, 0 | 6 | 12 | 24 | 48) {
+        return Err("Update interval must be 0, 6, 12, 24, or 48 hours.".into());
+    }
+    let mut settings = state.core.read().settings.clone();
+    settings.filter_update_interval_hours = hours;
+    state.persist_settings(&settings)?;
+    state.core.write().settings = settings;
+    let next = if hours > 0 {
+        Some(util::unix_now() + hours * 3600)
+    } else {
+        None
+    };
+    *state.next_update_at.lock() = next;
+    Ok(SchedulerStatus {
+        interval_hours: hours,
+        next_update_at: next,
+    })
+}
+
+#[tauri::command]
 pub async fn update_upstream(
     state: State<'_, Arc<AppState>>,
     url: String,
@@ -1124,10 +1283,12 @@ pub async fn update_upstream(
 ) -> Result<Settings, String> {
     let state = Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        let validated = util::validate_doh_url(&url)?;
+        let (validated, stamp_bootstrap) = util::resolve_doh_input(&url)?;
         let mut settings = state.core.read().settings.clone();
         settings.upstream_doh_url = validated;
-        if !bootstrap.trim().is_empty() {
+        if let Some(ip) = stamp_bootstrap {
+            settings.bootstrap_dns = ip;
+        } else if !bootstrap.trim().is_empty() {
             settings.bootstrap_dns = bootstrap.trim().to_string();
         }
         state.persist_settings(&settings)?;
@@ -1135,6 +1296,251 @@ pub async fn update_upstream(
         state.rebuild_upstream()?;
         state.engine.flush();
         Ok(settings)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn export_backup(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let core = state.core.read();
+    let payload = BackupPayload {
+        version: 1,
+        exported_at: util::now_rfc3339(),
+        settings: core.settings.clone(),
+        custom_rules: core.custom_rules.clone(),
+        rewrites: core.rewrites.clone(),
+        safe_search: core.safe_search.clone(),
+        subscriptions: core
+            .subscriptions
+            .iter()
+            .map(|s| BackupSubscription {
+                name: s.name.clone(),
+                source_url: s.source_url.clone(),
+                enabled: s.enabled,
+                format: s.format.clone(),
+                description: s.description.clone(),
+                category: s.category.clone(),
+                starred: s.starred,
+            })
+            .collect(),
+    };
+    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn import_backup(
+    state: State<'_, Arc<AppState>>,
+    raw_json: String,
+) -> Result<serde_json::Value, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        if raw_json.len() > 2 * 1024 * 1024 {
+            return Err("Backup file exceeds the 2 MB limit.".into());
+        }
+        let payload: BackupPayload =
+            serde_json::from_str(&raw_json).map_err(|e| format!("Invalid backup JSON: {e}"))?;
+        let (doh_url, _) = util::resolve_doh_input(&payload.settings.upstream_doh_url)?;
+        if !matches!(
+            payload.settings.filter_update_interval_hours,
+            0 | 6 | 12 | 24 | 48
+        ) {
+            return Err("Backup contains an unsupported filter update interval.".into());
+        }
+
+        let mut next_settings = payload.settings;
+        next_settings.upstream_doh_url = doh_url;
+        next_settings.system_dns_integrated = state.core.read().settings.system_dns_integrated;
+        state.persist_settings(&next_settings)?;
+        state.core.write().settings = next_settings.clone();
+        state.engine.set_cache_enabled(next_settings.cache_enabled);
+        *state.next_update_at.lock() = if next_settings.filter_update_interval_hours > 0 {
+            Some(util::unix_now() + next_settings.filter_update_interval_hours * 3600)
+        } else {
+            None
+        };
+
+        let mut rules_added = 0usize;
+        let mut rewrites_added = 0usize;
+        let mut subs_added = 0usize;
+
+        for rule in payload.custom_rules {
+            if state
+                .db
+                .lock()
+                .insert_rule(&rule.domain, &rule.action, &rule.notes)
+                .is_ok()
+            {
+                rules_added += 1;
+            }
+        }
+        for rw in payload.rewrites {
+            if rw.validate().is_ok() && state.db.lock().save_rewrite(&rw).is_ok() {
+                rewrites_added += 1;
+            }
+        }
+        for provider_id in payload.safe_search {
+            let valid = catalog::SAFESEARCH_PROVIDERS
+                .iter()
+                .any(|p| p.id == provider_id && p.supported);
+            if valid {
+                let _ = state.db.lock().set_safe_search(&provider_id, true);
+            }
+        }
+        for sub in payload.subscriptions {
+            let normalized = catalog::normalize_url(&sub.source_url);
+            let Ok(parsed) = url::Url::parse(&normalized) else {
+                continue;
+            };
+            if parsed.scheme() != "https"
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                continue;
+            }
+            let already = state
+                .core
+                .read()
+                .subscriptions
+                .iter()
+                .any(|s| catalog::normalize_url(&s.source_url) == normalized);
+            if already {
+                continue;
+            }
+            let seq = NEXT_SUB_SEQ.fetch_add(1, Ordering::Relaxed);
+            let created = Subscription {
+                id: format!("sub-{}-{seq}", util::unix_now_millis()),
+                name: catalog::sanitize(&sub.name, 80),
+                source_url: normalized,
+                enabled: sub.enabled,
+                format: if sub.format.trim().is_empty() {
+                    "hosts".into()
+                } else {
+                    sub.format
+                },
+                etag: String::new(),
+                last_modified: String::new(),
+                last_attempt_at: util::now_rfc3339(),
+                last_success_at: String::new(),
+                last_status: "pending".into(),
+                last_error: String::new(),
+                content_checksum: String::new(),
+                rule_count: 0,
+                description: catalog::sanitize(&sub.description, 220),
+                category: if sub.category.trim().is_empty() {
+                    "Custom".into()
+                } else {
+                    catalog::sanitize(&sub.category, 40)
+                },
+                starred: sub.starred,
+            };
+            if state.db.lock().insert_subscription(&created).is_ok() {
+                state.core.write().subscriptions.push(created);
+                subs_added += 1;
+            }
+        }
+
+        {
+            let db = state.db.lock();
+            let mut core = state.core.write();
+            core.custom_rules = db.rules()?;
+            core.rewrites = db.rewrites()?;
+            core.safe_search = db.safe_search_enabled()?;
+            core.subscriptions = db.subscriptions()?;
+        }
+        state.rebuild_index()?;
+        state.rebuild_rewrites();
+        state.rebuild_upstream()?;
+        state.engine.flush();
+
+        Ok(serde_json::json!({
+            "rulesAdded": rules_added,
+            "rewritesAdded": rewrites_added,
+            "subscriptionsAdded": subs_added,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn check_dns_leak(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<DiagnosticCheck>, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut checks = Vec::new();
+        let settings = state.core.read().settings.clone();
+
+        match DoHResolver::new(&settings.upstream_doh_url, &settings.bootstrap_dns, Duration::from_secs(6)) {
+            Ok(resolver) => match resolver.probe() {
+                Ok(ms) => checks.push(DiagnosticCheck {
+                    name: "Encrypted DoH upstream".into(),
+                    category: "Leak check".into(),
+                    status: "PASS".into(),
+                    details: format!("Resolved example.com over HTTPS via {} in {ms} ms.", settings.upstream_doh_url),
+                }),
+                Err(err) => checks.push(DiagnosticCheck {
+                    name: "Encrypted DoH upstream".into(),
+                    category: "Leak check".into(),
+                    status: "FAIL".into(),
+                    details: format!("DoH probe failed: {err}. User queries return SERVFAIL instead of falling back to plaintext."),
+                }),
+            },
+            Err(err) => checks.push(DiagnosticCheck {
+                name: "Encrypted DoH upstream".into(),
+                category: "Leak check".into(),
+                status: "FAIL".into(),
+                details: err,
+            }),
+        }
+
+        match platform::adapter_dns_servers() {
+            Ok(adapters) if adapters.is_empty() => checks.push(DiagnosticCheck {
+                name: "Adapter DNS servers".into(),
+                category: "Leak check".into(),
+                status: "WARN".into(),
+                details: "No connected IPv4 adapters reported by Windows.".into(),
+            }),
+            Ok(adapters) => {
+                let mut external = Vec::new();
+                let mut loopback = Vec::new();
+                for (alias, servers) in adapters {
+                    if servers.iter().any(|s| s == "127.0.0.1") && servers.iter().all(|s| s == "127.0.0.1") {
+                        loopback.push(alias);
+                    } else {
+                        external.push(format!("{alias} ({})", if servers.is_empty() { "none".into() } else { servers.join(", ") }));
+                    }
+                }
+                let status = if !external.is_empty() { "WARN" } else { "PASS" };
+                let details = if !external.is_empty() {
+                    format!("Traffic on these adapters bypasses BlockAds: {}.", external.join("; "))
+                } else {
+                    format!("All connected adapters point exclusively to 127.0.0.1: {}.", loopback.join(", "))
+                };
+                checks.push(DiagnosticCheck {
+                    name: "Adapter DNS servers".into(),
+                    category: "Leak check".into(),
+                    status: status.into(),
+                    details,
+                });
+            }
+            Err(err) => checks.push(DiagnosticCheck {
+                name: "Adapter DNS servers".into(),
+                category: "Leak check".into(),
+                status: "WARN".into(),
+                details: err,
+            }),
+        }
+
+        checks.push(DiagnosticCheck {
+            name: "Plaintext fallback policy".into(),
+            category: "Leak check".into(),
+            status: "PASS".into(),
+            details: "Zero silent fallback: upstream errors return SERVFAIL rather than sending user queries over UDP port 53.".into(),
+        });
+
+        Ok(checks)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1317,6 +1723,46 @@ pub fn run_diagnostics(state: State<'_, Arc<AppState>>) -> Vec<DiagnosticCheck> 
     checks
 }
 
+fn start_scheduler(state: Arc<AppState>, app: AppHandle) {
+    let running = Arc::clone(&state.loop_running);
+    let next_slot = Arc::clone(&state.next_update_at);
+    std::thread::spawn(move || {
+        while running.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_secs(1));
+            let interval = state.core.read().settings.filter_update_interval_hours;
+            if interval <= 0 {
+                continue;
+            }
+            let due = {
+                let slot = next_slot.lock();
+                matches!(*slot, Some(ts) if util::unix_now() >= ts)
+            };
+            if !due {
+                continue;
+            }
+            let ids: Vec<String> = state
+                .core
+                .read()
+                .subscriptions
+                .iter()
+                .filter(|s| s.enabled)
+                .map(|s| s.id.clone())
+                .collect();
+            for id in ids {
+                if !running.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = download_subscription(&state, &id);
+            }
+            // Add modest deterministic spread based on clock millis to avoid hammering hosts.
+            let base = interval * 3600;
+            let jitter = ((util::unix_now_millis() % 120) as i64) - 60;
+            *next_slot.lock() = Some(util::unix_now() + base + jitter);
+            let _ = app.emit("filters:updated", ());
+        }
+    });
+}
+
 /// Tray, windows and state wiring.
 pub fn run() {
     tauri::Builder::default()
@@ -1324,6 +1770,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let state = Arc::new(AppState::bootstrap(&handle)?);
             state.ensure_listener()?;
+            start_scheduler(Arc::clone(&state), handle.clone());
             app.manage(state);
             build_tray(&handle)?;
             if let Some(window) = app.get_webview_window("main") {
@@ -1346,17 +1793,21 @@ pub fn run() {
             get_telemetry,
             get_live_feed,
             get_query_log,
+            export_query_log,
             clear_query_log,
             get_history,
             simulate_query,
             get_filter_lists,
             get_catalog,
             toggle_filter_list,
+            toggle_filter_star,
             delete_filter_list,
             refresh_filter,
             refresh_all_filters,
             add_filter_subscription,
             preview_filter_url,
+            get_scheduler_status,
+            set_filter_update_interval,
             get_custom_rules,
             add_custom_rule,
             update_custom_rule,
@@ -1364,6 +1815,9 @@ pub fn run() {
             delete_custom_rule,
             get_settings,
             update_upstream,
+            export_backup,
+            import_backup,
+            check_dns_leak,
             get_rewrites,
             save_rewrite,
             delete_rewrite,
