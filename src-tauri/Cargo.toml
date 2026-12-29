@@ -19,7 +19,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 rusqlite = { version = "0.44", features = ["bundled"] }
 sha2 = "0.11"
 url = "2"
-parking_lot = "0.12"
+parking_lot = "0.13"
 time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 
 [target.'cfg(windows)'.dependencies]
