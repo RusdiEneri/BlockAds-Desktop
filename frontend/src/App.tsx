@@ -9,6 +9,7 @@ import { FilterListsView } from './features/filters/FilterListsView';
 import { CustomRulesView } from './features/rules/CustomRulesView';
 import { SettingsView } from './features/settings/SettingsView';
 import { DiagnosticsView } from './features/diagnostics/DiagnosticsView';
+import { FirewallView } from './features/firewall/FirewallView';
 import { ipc, errorMessage } from './lib/ipc';
 import { getDict, loadLocale, saveLocale, type Locale } from './lib/i18n';
 import {
@@ -70,6 +71,7 @@ export function App() {
     querylog: dict.titleLogs,
     filters: dict.titleFilters,
     rules: dict.titleRules,
+    firewall: dict.titleFirewall,
     settings: dict.titleSettings,
     diagnostics: dict.titleStats,
   };
@@ -251,7 +253,7 @@ export function App() {
     <div className="flex h-screen w-screen overflow-hidden bg-[var(--color-bg)] text-[var(--color-on-surface)]">
       {showSplash ? (
         <SplashScreen
-          version={appInfo?.version ?? '0.6.1'}
+          version={appInfo?.version ?? '0.7.0'}
           isReady={!booting && !bootError}
           error={bootError}
           onRetry={boot}
@@ -262,7 +264,7 @@ export function App() {
       <Sidebar
         currentTab={tab}
         onSelectTab={setTab}
-        appVersion={appInfo ? `v${appInfo.version}` : 'v0.6.1'}
+        appVersion={appInfo ? `v${appInfo.version}` : 'v0.7.0'}
         isProtected={status?.systemDns ?? false}
         listenAddr={status?.running ? status.listenAddr : undefined}
         breakerOpen={telemetry?.breakerOpen ?? false}
@@ -387,6 +389,8 @@ export function App() {
                   dict={dict}
                 />
               ) : null}
+
+              {tab === 'firewall' ? <FirewallView /> : null}
 
               {tab === 'settings' ? (
                 <SettingsView

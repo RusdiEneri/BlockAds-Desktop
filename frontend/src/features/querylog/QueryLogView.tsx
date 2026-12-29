@@ -4,7 +4,7 @@ import { NeoBadge } from '../../components/NeoBadge';
 import { NeoButton } from '../../components/NeoButton';
 import { ipc, errorMessage, triggerTextDownload } from '../../lib/ipc';
 import type { Dict } from '../../lib/i18n';
-import type { LiveEvent, QueryLogEntry } from '../../lib/types';
+import type { AppCandidate, LiveEvent, QueryLogEntry } from '../../lib/types';
 
 interface QueryLogViewProps {
   feed: LiveEvent[];
@@ -26,6 +26,8 @@ export function QueryLogView({
   const [domain, setDomain] = useState('');
   const [status, setStatus] = useState<string>(initialStatus || 'ALL');
   const [queryType, setQueryType] = useState<string>('ALL');
+  const [appFilter, setAppFilter] = useState<string>('ALL');
+  const [loggedApps, setLoggedApps] = useState<AppCandidate[]>([]);
   const [hoursFilter, setHoursFilter] = useState<string>('');
   const [entries, setEntries] = useState<QueryLogEntry[]>([]);
   const [total, setTotal] = useState(0);
@@ -47,14 +49,30 @@ export function QueryLogView({
 
   const latestEventId = feed[0]?.id ?? 0;
   const qtypeParam = queryType === 'ALL' ? null : queryType;
+  const appParam = appFilter === 'ALL' ? null : appFilter;
   const hoursParam = hoursFilter ? Number(hoursFilter) : null;
+
+  useEffect(() => {
+    ipc
+      .getLoggedApps()
+      .then(setLoggedApps)
+      .catch(() => undefined);
+  }, [latestEventId]);
 
   useEffect(() => {
     let cancelled = false;
     const timer = setTimeout(() => {
       setLoading(true);
       ipc
-        .getQueryLog(domain, status, 200, 0, qtypeParam, hoursParam)
+        .getQueryLog({
+          domain,
+          status,
+          queryType: qtypeParam,
+          appName: appParam,
+          hours: hoursParam,
+          limit: 200,
+          offset: 0,
+        })
         .then((result) => {
           if (cancelled) return;
           setEntries(result.entries);
@@ -73,7 +91,7 @@ export function QueryLogView({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [domain, status, qtypeParam, hoursParam, latestEventId]);
+  }, [domain, status, qtypeParam, appParam, hoursParam, latestEventId]);
 
   function selectStatus(next: string) {
     setStatus(next);
@@ -84,7 +102,15 @@ export function QueryLogView({
     setNotice(null);
     try {
       await ipc.clearQueryLog();
-      const fresh = await ipc.getQueryLog(domain, status, 200, 0, qtypeParam, hoursParam);
+      const fresh = await ipc.getQueryLog({
+        domain,
+        status,
+        queryType: qtypeParam,
+        appName: appParam,
+        hours: hoursParam,
+        limit: 200,
+        offset: 0,
+      });
       setEntries(fresh.entries);
       setTotal(fresh.total);
       setError(null);
@@ -98,7 +124,18 @@ export function QueryLogView({
     setError(null);
     setNotice(null);
     try {
-      const payload = await ipc.exportQueryLog(domain, status, qtypeParam, hoursParam, format);
+      const payload = await ipc.exportQueryLog(
+        {
+          domain,
+          status,
+          queryType: qtypeParam,
+          appName: appParam,
+          hours: hoursParam,
+          limit: 5000,
+          offset: 0,
+        },
+        format
+      );
       const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
       triggerTextDownload(`blockads-query-log.${format}`, payload, mime);
       setNotice(`Exported filtered query log as ${format.toUpperCase()}.`);
@@ -106,6 +143,17 @@ export function QueryLogView({
       setError(errorMessage(err));
     } finally {
       setExporting(null);
+    }
+  }
+
+  async function blockApp(appPath: string, appName: string) {
+    setError(null);
+    setNotice(null);
+    try {
+      await ipc.addFirewallRule(appPath, 'Blocked from query log');
+      setNotice(`Added WFP firewall rule for ${appName}.`);
+    } catch (err) {
+      setError(errorMessage(err));
     }
   }
 
@@ -171,7 +219,7 @@ export function QueryLogView({
 
         {/* Filter & export toolbar */}
         <div className="flex flex-col gap-3 border-b border-[var(--color-border)] px-5 py-3.5 lg:flex-row lg:items-end lg:justify-between">
-          <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-[1fr_120px_130px]">
+          <div className="grid flex-1 grid-cols-1 gap-3 sm:grid-cols-[1fr_140px_110px_120px]">
             <div>
               <label
                 htmlFor="log-domain"
@@ -192,6 +240,28 @@ export function QueryLogView({
                   className={`w-full pl-8 ${inputClass}`}
                 />
               </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="log-app"
+                className="mb-1 block text-[11px] font-medium text-[var(--color-on-surface-variant)]"
+              >
+                App
+              </label>
+              <select
+                id="log-app"
+                value={appFilter}
+                onChange={(event) => setAppFilter(event.target.value)}
+                className={`w-full ${inputClass}`}
+              >
+                <option value="ALL">All apps</option>
+                {loggedApps.map((app) => (
+                  <option key={app.appName} value={app.appName}>
+                    {app.appName}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div>
@@ -293,8 +363,8 @@ export function QueryLogView({
                   <tr className="border-b border-[var(--color-border)] bg-[var(--color-bg)] text-[11px] font-medium text-[var(--color-on-surface-variant)]">
                     <th className="py-2.5 pl-5 pr-3">Time</th>
                     <th className="px-3 py-2.5">Domain</th>
+                    <th className="px-3 py-2.5">App</th>
                     <th className="px-3 py-2.5">Type</th>
-                    <th className="px-3 py-2.5">Client</th>
                     <th className="px-3 py-2.5">RTT</th>
                     <th className="px-3 py-2.5">Rule / Reason</th>
                     <th className="px-3 py-2.5">Verdict</th>
@@ -319,19 +389,22 @@ export function QueryLogView({
                         >
                           {entry.domain}
                         </td>
+                        <td
+                          className="mono-data max-w-[140px] truncate px-3 py-2.5 text-[11.5px] text-[var(--color-on-surface-variant)]"
+                          title={entry.appPath || entry.clientIp}
+                        >
+                          {entry.appName || entry.clientIp}
+                        </td>
                         <td className="px-3 py-2.5">
                           <span className="mono-data rounded-[4px] bg-[var(--color-surface-elevated)] px-1.5 py-0.5 text-[11px] text-[var(--color-on-surface-variant)]">
                             {entry.queryType}
                           </span>
                         </td>
                         <td className="mono-data whitespace-nowrap px-3 py-2.5 text-[11.5px] text-[var(--color-on-surface-variant)]">
-                          {entry.clientIp}
-                        </td>
-                        <td className="mono-data whitespace-nowrap px-3 py-2.5 text-[11.5px] text-[var(--color-on-surface-variant)]">
                           {entry.status === 'ALLOWED' ? `${entry.upstreamLatencyMs}ms` : '--'}
                         </td>
                         <td
-                          className="max-w-[220px] truncate px-3 py-2.5 text-[11.5px] text-[var(--color-on-surface-variant)]"
+                          className="max-w-[200px] truncate px-3 py-2.5 text-[11.5px] text-[var(--color-on-surface-variant)]"
                           title={entry.reason || entry.filterRule}
                         >
                           {entry.filterRule || entry.reason || '--'}
@@ -357,6 +430,16 @@ export function QueryLogView({
                             >
                               {dict.allowAction}
                             </button>
+                            {entry.appPath ? (
+                              <button
+                                type="button"
+                                title={`Block all traffic from ${entry.appName}`}
+                                onClick={() => void blockApp(entry.appPath, entry.appName)}
+                                className="rounded-[5px] border border-[var(--color-border-strong)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-on-surface-variant)] transition-colors hover:text-[var(--color-on-surface)]"
+                              >
+                                Block app
+                              </button>
+                            ) : null}
                           </div>
                         </td>
                       </tr>
@@ -382,8 +465,8 @@ export function QueryLogView({
                           {entry.domain}
                         </p>
                         <p className="mono-data mt-0.5 text-[11px] text-[var(--color-on-surface-variant)]">
-                          {entry.timestamp.replace('T', ' ').replace('Z', '').slice(11, 19)} ·{' '}
-                          {entry.queryType} · {entry.clientIp}
+                          {entry.timestamp.replace('T', ' ').replace('Z', '').slice(11, 19)}
+                          {entry.appName ? ` · ${entry.appName}` : ''} · {entry.queryType}
                         </p>
                       </div>
                       <NeoBadge tone={isBlocked ? 'blocked' : isFailed ? 'warn' : 'active'}>

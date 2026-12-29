@@ -8,11 +8,19 @@ import {
   PanelLeftOpen,
   Settings,
   Shield,
+  ShieldBan,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import type { Dict } from '../lib/i18n';
 
-export type NavTab = 'dashboard' | 'querylog' | 'filters' | 'rules' | 'settings' | 'diagnostics';
+export type NavTab =
+  | 'dashboard'
+  | 'querylog'
+  | 'filters'
+  | 'rules'
+  | 'firewall'
+  | 'settings'
+  | 'diagnostics';
 
 interface SidebarProps {
   currentTab: NavTab;
@@ -52,6 +60,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       items: [
         { id: 'filters', label: dict.navFilters, icon: Shield },
         { id: 'rules', label: dict.navRules, icon: ListChecks },
+        { id: 'firewall', label: dict.navFirewall, icon: ShieldBan },
         { id: 'settings', label: dict.navSettings, icon: Settings },
       ],
     },

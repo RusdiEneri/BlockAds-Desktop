@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-29
+
+### Added
+- Local DNS VPN mode (`src-tauri/src/wintun_vpn.rs`) powered by WireGuard's signed `wintun.dll` loaded dynamically with explicit Authenticode verification (`WireGuard LLC`), creating a `BlockAds VPN` TUN adapter (`10.177.0.2/30` -> `10.177.0.1:53`) with pure-Rust IPv4/UDP DNS parsing, checksum recomputation, and an 8-worker packet pool.
+- Per-app DNS query attribution (`src-tauri/src/app_lookup.rs`) using Windows IpHelper (`GetExtendedUdpTable`, `GetExtendedTcpTable`, `QueryFullProcessImageNameW`) with a 15-second PID cache, wired into UDP, TCP, and TUN handlers.
+- Per-app outbound firewall (`src-tauri/src/firewall.rs`) backed by a Windows Filtering Platform (WFP) dynamic session (`FWPM_SESSION_FLAG_DYNAMIC`) blocking IPv4 and IPv6 `ALE_AUTH_CONNECT` traffic by `ALE_APP_ID` with auto-cleanup on exit and self-block protection.
+- SQLite migration v3 (`wintun_wfp_per_app`) adding `protection_mode`, `firewall_enabled`, `query_events.app_name`/`app_path`, and the `firewall_rules` table.
+- New `Firewall` view (`frontend/src/features/firewall/FirewallView.tsx`), Query Log app filter dropdown, `App` column, quick `Block app` action, and Settings controls for `Interception mode` and `Install signed Wintun`.
+- Elevated Windows integration test (`src-tauri/tests/live_windows_features.rs`) covering real IpHelper attribution, WFP dynamic sessions, and live Wintun DNS round-trips.
+
+### Fixed
+- Disabled IPv4 Duplicate Address Detection (`DadTransmits 0`) and Router Discovery before assigning the Wintun TUN address so `10.177.0.2` transitions immediately to `Preferred` instead of triggering `WSAEHOSTUNREACH` (`10065`).
+
+### Performance
+- Boxed `UpstreamTask` inside `FastPath` to shrink fast-path stack frames by 224 bytes.
+- Verified live Windows release build at `30.1 MB` working set (`9.8 MB` private), `0.37 ms` avg cached burst lookup, `19.2 ms` reused-H2 DoH lookup, and 73/73 post-upgrade queries attributed.
+
 ## [0.6.1] - 2026-12-29
 
 ### Fixed

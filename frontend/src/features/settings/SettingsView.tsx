@@ -13,6 +13,7 @@ import type {
   DiagnosticCheck,
   SafeSearchRow,
   StartupStatus,
+  WintunStatus,
 } from '../../lib/types';
 
 interface SettingsViewProps {
@@ -91,11 +92,51 @@ export function SettingsView({
   const [url, setUrl] = useState(settings?.upstreamDohUrl ?? '');
   const [bootstrap, setBootstrap] = useState(settings?.bootstrapDns ?? '');
   const [busy, setBusy] = useState(false);
+  const [installingWintun, setInstallingWintun] = useState(false);
+  const [wintun, setWintun] = useState<WintunStatus | null>(null);
   const [checkingLeak, setCheckingLeak] = useState(false);
   const [leakChecks, setLeakChecks] = useState<DiagnosticCheck[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    ipc
+      .getWintunStatus()
+      .then(setWintun)
+      .catch(() => undefined);
+  }, [settings?.protectionMode]);
+
+  async function switchMode(nextMode: 'proxy' | 'wintun') {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const next = await ipc.setProtectionMode(nextMode);
+      setNotice(next.message);
+      setWintun(await ipc.getWintunStatus());
+      onChanged();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleInstallWintun() {
+    setInstallingWintun(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const status = await ipc.installWintun();
+      setWintun(status);
+      setNotice('Verified and installed signed Wintun driver into app data.');
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setInstallingWintun(false);
+    }
+  }
 
   useEffect(() => {
     if (!settings) return;
@@ -482,6 +523,68 @@ export function SettingsView({
 
         {/* Right rail column: Appearance, Backup, Startup, Storage */}
         <div className="flex flex-col gap-4">
+          <NeoCard
+            title="Interception mode"
+            subtitle="Choose loopback DNS proxy or local virtual VPN (Wintun TUN)"
+          >
+            <div className="flex flex-col gap-3">
+              <div className="grid grid-cols-2 gap-1 rounded-[8px] border border-[var(--color-border)] bg-[var(--color-bg)] p-0.5">
+                {(
+                  [
+                    { id: 'proxy', label: 'Loopback DNS' },
+                    { id: 'wintun', label: 'Local VPN (TUN)' },
+                  ] as const
+                ).map((mode) => {
+                  const selected = (settings?.protectionMode ?? 'proxy') === mode.id;
+                  return (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      aria-pressed={selected}
+                      disabled={busy}
+                      onClick={() => void switchMode(mode.id)}
+                      className={`h-8 rounded-[6px] text-[12px] font-medium transition-colors disabled:opacity-60 ${
+                        selected
+                          ? 'bg-[var(--color-primary-container)] text-[var(--color-on-primary-container)]'
+                          : 'text-[var(--color-on-surface-variant)] hover:text-[var(--color-on-surface)]'
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {wintun ? (
+                <div className="flex flex-col gap-2 text-[12px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <NeoBadge tone={wintun.dllFound ? 'active' : 'warn'}>
+                      {wintun.dllFound ? 'wintun.dll ready' : 'wintun.dll missing'}
+                    </NeoBadge>
+                    <NeoBadge tone={wintun.elevated ? 'active' : 'neutral'}>
+                      {wintun.elevated ? 'Admin' : 'Standard user'}
+                    </NeoBadge>
+                  </div>
+                  <p className="leading-5 text-[var(--color-on-surface-variant)]">
+                    {wintun.message}
+                  </p>
+                  {!wintun.dllFound ? (
+                    <div>
+                      <NeoButton
+                        size="sm"
+                        variant="tonal"
+                        isLoading={installingWintun}
+                        onClick={() => void handleInstallWintun()}
+                      >
+                        Install signed Wintun
+                      </NeoButton>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </NeoCard>
+
           <NeoCard
             title={dict.appearance}
             subtitle="WCAG AA calibrated dark and light palettes"

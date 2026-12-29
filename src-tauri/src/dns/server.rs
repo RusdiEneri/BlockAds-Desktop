@@ -135,7 +135,16 @@ fn udp_loop(
     while running.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buf) {
             Ok((len, peer)) => {
-                match resolver.handle_fast(&buf[..len], &peer.ip().to_string(), "UDP") {
+                let peer_ip = peer.ip().to_string();
+                let (app_name, app_path) =
+                    crate::app_lookup::resolve_owner(&peer_ip, peer.port(), "UDP");
+                match resolver.handle_fast_with_app(
+                    &buf[..len],
+                    &peer_ip,
+                    &app_name,
+                    &app_path,
+                    "UDP",
+                ) {
                     FastPath::Reply(reply) => {
                         if !reply.is_empty() {
                             let _ = socket.send_to(&reply, peer);
@@ -143,7 +152,7 @@ fn udp_loop(
                     }
                     FastPath::Upstream(task) => {
                         let fallback_req = task.request.clone();
-                        let job = UdpJob { peer, task };
+                        let job = UdpJob { peer, task: *task };
                         if let Err(err) = tx.try_send(job) {
                             let servfail = crate::dns::proto::error_reply(
                                 &fallback_req,
@@ -217,7 +226,12 @@ fn handle_tcp(mut stream: TcpStream, peer: SocketAddr, resolver: Arc<Resolver>) 
     if stream.read_exact(&mut body).is_err() {
         return;
     }
-    let reply = resolver.handle(&body, &peer.ip().to_string(), "TCP");
+    let peer_ip = peer.ip().to_string();
+    let (app_name, app_path) = crate::app_lookup::resolve_owner(&peer_ip, peer.port(), "TCP");
+    let reply = match resolver.handle_fast_with_app(&body, &peer_ip, &app_name, &app_path, "TCP") {
+        crate::dns::FastPath::Reply(reply) => reply,
+        crate::dns::FastPath::Upstream(task) => resolver.finish_upstream(*task, &peer_ip, "TCP"),
+    };
     if reply.is_empty() || reply.len() > u16::MAX as usize {
         return;
     }

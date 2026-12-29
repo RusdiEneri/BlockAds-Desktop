@@ -2,6 +2,7 @@ export interface ProtectionStatus {
   running: boolean;
   armed: boolean;
   systemDns: boolean;
+  mode: string;
   state: string;
   listenAddr: string;
   upstreamUrl: string;
@@ -44,6 +45,8 @@ export interface LiveEvent {
   latencyMs: number;
   rule: string;
   clientIp: string;
+  appName: string;
+  appPath: string;
 }
 
 export interface HistoryBucket {
@@ -57,11 +60,23 @@ export interface QueryLogEntry {
   timestamp: string;
   domain: string;
   clientIp: string;
+  appName: string;
+  appPath: string;
   queryType: string;
   status: string;
   upstreamLatencyMs: number;
   filterRule: string;
   reason: string;
+}
+
+export interface QueryLogRequest {
+  domain: string;
+  status: string;
+  queryType: string | null;
+  appName: string | null;
+  hours: number | null;
+  limit: number;
+  offset: number;
 }
 
 export interface FilterList {
@@ -129,6 +144,8 @@ export interface AppSettings {
   autoStart: boolean;
   systemDnsIntegrated: boolean;
   filterUpdateIntervalHours: number;
+  protectionMode: string;
+  firewallEnabled: boolean;
 }
 
 export interface RewriteRule {
@@ -185,4 +202,37 @@ export interface FilterUpdateInput {
   format: string;
   category: string;
   description: string;
+}
+
+export interface AppCandidate {
+  appName: string;
+  appPath: string;
+}
+
+export interface WintunStatus {
+  dllFound: boolean;
+  dllPath: string;
+  elevated: boolean;
+  running: boolean;
+  adapterName: string;
+  virtualIp: string;
+  dnsIp: string;
+  message: string;
+}
+
+export interface FirewallRule {
+  id: string;
+  appName: string;
+  appPath: string;
+  enabled: boolean;
+  notes: string;
+  createdAt: string;
+}
+
+export interface FirewallStatus {
+  enabled: boolean;
+  enforced: boolean;
+  elevated: boolean;
+  activeFilters: number;
+  message: string;
 }

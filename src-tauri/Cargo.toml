@@ -1,6 +1,6 @@
 [package]
 name = "blockads-desktop"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.77"
 description = "Lightweight Windows DNS ad-blocker and privacy shield"
@@ -25,8 +25,13 @@ time = { version = "0.3", features = ["formatting", "macros", "local-offset"] }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.101", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
+    "Win32_System_Rpc",
     "Win32_System_Threading",
 ] }
 windows-registry = "0.101"

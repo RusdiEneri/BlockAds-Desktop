@@ -167,9 +167,14 @@ fn delete_run_value() -> Result<(), String> {
     Ok(())
 }
 
-/// Apply loopback DNS to every connected physical adapter, recording each
-/// adapter's previous configuration so restoration preserves static DNS.
+/// Apply DNS servers to every connected physical adapter, recording previous
+/// settings so restoration preserves static DNS.
 pub fn apply_system_dns(ipv6_bound: bool) -> Result<String, String> {
+    let v6 = if ipv6_bound { Some("::1") } else { None };
+    apply_system_dns_target("127.0.0.1", v6)
+}
+
+pub fn apply_system_dns_target(target_v4: &str, target_v6: Option<&str>) -> Result<String, String> {
     let backups = snapshot_connected_adapters()?;
     if backups.is_empty() {
         return Err("No connected network adapters were found.".into());
@@ -185,13 +190,13 @@ pub fn apply_system_dns(ipv6_bound: bool) -> Result<String, String> {
                 "dns",
                 &format!("name={}", backup.alias),
                 "static",
-                "127.0.0.1",
+                target_v4,
                 "primary",
             ],
         );
         if v4.is_err() {
             // Roll back any adapter already switched so we never leave half the
-            // machine pointing at loopback.
+            // machine pointing at a dead resolver.
             for done in &applied {
                 restore_adapter(done);
             }
@@ -200,7 +205,7 @@ pub fn apply_system_dns(ipv6_bound: bool) -> Result<String, String> {
                 backup.alias
             ));
         }
-        if ipv6_bound {
+        if let Some(v6_addr) = target_v6 {
             let _ = run_hidden(
                 "netsh",
                 &[
@@ -210,7 +215,7 @@ pub fn apply_system_dns(ipv6_bound: bool) -> Result<String, String> {
                     "dnsservers",
                     &format!("name={}", backup.alias),
                     "static",
-                    "::1",
+                    v6_addr,
                     "primary",
                 ],
             );
@@ -221,7 +226,7 @@ pub fn apply_system_dns(ipv6_bound: bool) -> Result<String, String> {
     *DNS_BACKUP.lock() = Some(applied);
     let _ = run_hidden("ipconfig", &["/flushdns"]);
     Ok(format!(
-        "System DNS now routes through BlockAds on: {}",
+        "System DNS now routes through {target_v4} on: {}",
         names.join(", ")
     ))
 }
@@ -436,6 +441,13 @@ fn connected_adapter_names() -> Result<Vec<String>, String> {
         })
         .map(str::to_string)
         .collect())
+}
+
+pub fn run_powershell(script: &str) -> Result<String, String> {
+    run_hidden(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+    )
 }
 
 fn run_hidden(program: &str, args: &[&str]) -> Result<String, String> {

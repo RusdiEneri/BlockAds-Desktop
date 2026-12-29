@@ -43,6 +43,8 @@ pub struct QueryEvent {
     pub timestamp: String,
     pub domain: String,
     pub client_ip: String,
+    pub app_name: String,
+    pub app_path: String,
     pub query_type: String,
     pub decision: Decision,
     pub latency_ms: u32,
@@ -89,13 +91,15 @@ pub struct UpstreamTask {
     pub domain: String,
     pub query_type: String,
     pub allow_rule: String,
+    pub app_name: String,
+    pub app_path: String,
     pub upstream: Arc<DoHResolver>,
 }
 
 /// Outcome of the non-blocking local resolution stage.
 pub enum FastPath {
     Reply(Vec<u8>),
-    Upstream(UpstreamTask),
+    Upstream(Box<UpstreamTask>),
 }
 
 struct EventDetails {
@@ -109,6 +113,8 @@ struct EventDetails {
 #[derive(Clone, Copy)]
 struct QuerySource<'a> {
     client_ip: &'a str,
+    app_name: &'a str,
+    app_path: &'a str,
     protocol: &'static str,
 }
 
@@ -233,6 +239,8 @@ impl Resolver {
             timestamp: crate::util::now_rfc3339(),
             domain,
             client_ip: source.client_ip.to_string(),
+            app_name: source.app_name.to_string(),
+            app_path: source.app_path.to_string(),
             query_type,
             decision: details.decision,
             latency_ms: details.latency_ms,
@@ -246,6 +254,17 @@ impl Resolver {
     /// Run rewrites, blocklists, cache lookup, failure damping, and breaker
     /// checks without touching the network.
     pub fn handle_fast(&self, raw: &[u8], client_ip: &str, protocol: &'static str) -> FastPath {
+        self.handle_fast_with_app(raw, client_ip, "", "", protocol)
+    }
+
+    pub fn handle_fast_with_app(
+        &self,
+        raw: &[u8],
+        client_ip: &str,
+        app_name: &str,
+        app_path: &str,
+        protocol: &'static str,
+    ) -> FastPath {
         let Some(request) = proto::parse_request(raw) else {
             return FastPath::Reply(Vec::new());
         };
@@ -253,6 +272,8 @@ impl Resolver {
         let query_type = qtype::name(request.question.qtype);
         let source = QuerySource {
             client_ip,
+            app_name,
+            app_path,
             protocol,
         };
 
@@ -419,13 +440,15 @@ impl Resolver {
             return FastPath::Reply(reply);
         }
 
-        FastPath::Upstream(UpstreamTask {
+        FastPath::Upstream(Box::new(UpstreamTask {
             request,
             domain,
             query_type,
             allow_rule,
+            app_name: app_name.to_string(),
+            app_path: app_path.to_string(),
             upstream,
-        })
+        }))
     }
 
     /// Execute the blocking DoH lookup returned by `handle_fast`.
@@ -437,6 +460,8 @@ impl Resolver {
     ) -> Vec<u8> {
         let source = QuerySource {
             client_ip,
+            app_name: &task.app_name,
+            app_path: &task.app_path,
             protocol,
         };
         let started = std::time::Instant::now();
@@ -504,11 +529,25 @@ impl Resolver {
         }
     }
 
-    /// Synchronous entry point used by TCP workers and probes.
+    /// Synchronous entry point used by TCP workers, TUN pump, and probes.
     pub fn handle(&self, raw: &[u8], client_ip: &str, protocol: &'static str) -> Vec<u8> {
         match self.handle_fast(raw, client_ip, protocol) {
             FastPath::Reply(reply) => reply,
-            FastPath::Upstream(task) => self.finish_upstream(task, client_ip, protocol),
+            FastPath::Upstream(task) => self.finish_upstream(*task, client_ip, protocol),
+        }
+    }
+
+    pub fn handle_with_port(
+        &self,
+        raw: &[u8],
+        client_ip: &str,
+        client_port: u16,
+        protocol: &'static str,
+    ) -> Vec<u8> {
+        let (app_name, app_path) = crate::app_lookup::resolve_owner(client_ip, client_port, "UDP");
+        match self.handle_fast_with_app(raw, client_ip, &app_name, &app_path, protocol) {
+            FastPath::Reply(reply) => reply,
+            FastPath::Upstream(task) => self.finish_upstream(*task, client_ip, protocol),
         }
     }
 

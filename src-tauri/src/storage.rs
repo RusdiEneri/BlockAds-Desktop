@@ -19,6 +19,10 @@ fn default_update_interval_hours() -> i64 {
     24
 }
 
+fn default_protection_mode() -> String {
+    "proxy".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -30,6 +34,10 @@ pub struct Settings {
     pub system_dns_integrated: bool,
     #[serde(default = "default_update_interval_hours")]
     pub filter_update_interval_hours: i64,
+    #[serde(default = "default_protection_mode")]
+    pub protection_mode: String,
+    #[serde(default)]
+    pub firewall_enabled: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +50,8 @@ impl Default for Settings {
             auto_start: false,
             system_dns_integrated: false,
             filter_update_interval_hours: 24,
+            protection_mode: "proxy".into(),
+            firewall_enabled: false,
         }
     }
 }
@@ -107,11 +117,26 @@ pub struct LogEntry {
     pub timestamp: String,
     pub domain: String,
     pub client_ip: String,
+    #[serde(default)]
+    pub app_name: String,
+    #[serde(default)]
+    pub app_path: String,
     pub query_type: String,
     pub status: String,
     pub upstream_latency_ms: i64,
     pub filter_rule: String,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LogQuery<'a> {
+    pub domain: &'a str,
+    pub status: &'a str,
+    pub query_type: &'a str,
+    pub app_name: &'a str,
+    pub hours: Option<i64>,
+    pub limit: i64,
+    pub offset: i64,
 }
 
 pub struct Store {
@@ -266,6 +291,58 @@ impl Store {
                 params![now_rfc3339()],
             )
             .map_err(|e| e.to_string())?;
+        if !self.has_column("app_settings", "protection_mode")? {
+            self.conn
+                .execute(
+                    "ALTER TABLE app_settings ADD COLUMN protection_mode TEXT NOT NULL DEFAULT 'proxy'",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if !self.has_column("app_settings", "firewall_enabled")? {
+            self.conn
+                .execute(
+                    "ALTER TABLE app_settings ADD COLUMN firewall_enabled INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if !self.has_column("query_events", "app_name")? {
+            self.conn
+                .execute(
+                    "ALTER TABLE query_events ADD COLUMN app_name TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if !self.has_column("query_events", "app_path")? {
+            self.conn
+                .execute(
+                    "ALTER TABLE query_events ADD COLUMN app_path TEXT NOT NULL DEFAULT ''",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        self.conn
+            .execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS firewall_rules (
+                    id TEXT PRIMARY KEY,
+                    app_name TEXT NOT NULL,
+                    app_path TEXT NOT NULL UNIQUE,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                "#,
+            )
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (3, 'wintun_wfp_per_app', ?1)",
+                params![now_rfc3339()],
+            )
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -289,7 +366,7 @@ impl Store {
         let found = self
             .conn
             .query_row(
-                "SELECT upstream_doh_url, bootstrap_dns, cache_enabled, cache_size, auto_start, system_dns_integrated, filter_update_interval_hours FROM app_settings WHERE id = 1",
+                "SELECT upstream_doh_url, bootstrap_dns, cache_enabled, cache_size, auto_start, system_dns_integrated, filter_update_interval_hours, protection_mode, firewall_enabled FROM app_settings WHERE id = 1",
                 [],
                 |row| {
                     Ok(Settings {
@@ -300,6 +377,8 @@ impl Store {
                         auto_start: row.get(4)?,
                         system_dns_integrated: row.get(5)?,
                         filter_update_interval_hours: row.get(6)?,
+                        protection_mode: row.get(7)?,
+                        firewall_enabled: row.get(8)?,
                     })
                 },
             )
@@ -311,8 +390,8 @@ impl Store {
     pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO app_settings (id, upstream_doh_url, bootstrap_dns, cache_enabled, cache_size, auto_start, system_dns_integrated, filter_update_interval_hours, updated_at)
-                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO app_settings (id, upstream_doh_url, bootstrap_dns, cache_enabled, cache_size, auto_start, system_dns_integrated, filter_update_interval_hours, protection_mode, firewall_enabled, updated_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(id) DO UPDATE SET
                     upstream_doh_url = excluded.upstream_doh_url,
                     bootstrap_dns = excluded.bootstrap_dns,
@@ -321,6 +400,8 @@ impl Store {
                     auto_start = excluded.auto_start,
                     system_dns_integrated = excluded.system_dns_integrated,
                     filter_update_interval_hours = excluded.filter_update_interval_hours,
+                    protection_mode = excluded.protection_mode,
+                    firewall_enabled = excluded.firewall_enabled,
                     updated_at = excluded.updated_at",
                 params![
                     settings.upstream_doh_url,
@@ -330,6 +411,8 @@ impl Store {
                     settings.auto_start as i64,
                     settings.system_dns_integrated as i64,
                     settings.filter_update_interval_hours,
+                    settings.protection_mode,
+                    settings.firewall_enabled as i64,
                     now_rfc3339()
                 ],
             )
@@ -776,8 +859,8 @@ impl Store {
         {
             let mut stmt = tx
                 .prepare(
-                    "INSERT OR IGNORE INTO query_events (id, timestamp, domain, client_ip, query_type, status, upstream_latency_ms, filter_rule, reason)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT OR IGNORE INTO query_events (id, timestamp, domain, client_ip, app_name, app_path, query_type, status, upstream_latency_ms, filter_rule, reason)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )
                 .map_err(|e| e.to_string())?;
             for entry in entries {
@@ -786,6 +869,8 @@ impl Store {
                     entry.timestamp,
                     entry.domain,
                     entry.client_ip,
+                    entry.app_name,
+                    entry.app_path,
                     entry.query_type,
                     entry.status,
                     entry.upstream_latency_ms,
@@ -808,27 +893,25 @@ impl Store {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    pub fn query_log(
-        &self,
-        domain_filter: &str,
-        status_filter: &str,
-        query_type_filter: &str,
-        hours_filter: Option<i64>,
-        limit: i64,
-        offset: i64,
-    ) -> Result<(Vec<LogEntry>, i64), String> {
-        let like = format!("%{}%", domain_filter.trim().to_ascii_lowercase());
-        let status = if status_filter.trim().is_empty() {
+    pub fn query_log(&self, filter: &LogQuery<'_>) -> Result<(Vec<LogEntry>, i64), String> {
+        let like = format!("%{}%", filter.domain.trim().to_ascii_lowercase());
+        let status = if filter.status.trim().is_empty() {
             "ALL".to_string()
         } else {
-            status_filter.trim().to_ascii_uppercase()
+            filter.status.trim().to_ascii_uppercase()
         };
-        let qtype = if query_type_filter.trim().is_empty() {
+        let qtype = if filter.query_type.trim().is_empty() {
             "ALL".to_string()
         } else {
-            query_type_filter.trim().to_ascii_uppercase()
+            filter.query_type.trim().to_ascii_uppercase()
         };
-        let since = hours_filter
+        let app = if filter.app_name.trim().is_empty() {
+            "ALL".to_string()
+        } else {
+            filter.app_name.trim().to_ascii_lowercase()
+        };
+        let since = filter
+            .hours
             .filter(|h| *h > 0)
             .map(|h| {
                 let ts = time::OffsetDateTime::now_utc() - time::Duration::hours(h.clamp(1, 720));
@@ -837,39 +920,145 @@ impl Store {
             })
             .unwrap_or_default();
 
-        let where_clause = "WHERE (?1 = '%%' OR domain LIKE ?1) AND (?2 = 'ALL' OR status = ?2) AND (?3 = 'ALL' OR query_type = ?3) AND (?4 = '' OR timestamp >= ?4)";
+        let where_clause = "WHERE (?1 = '%%' OR domain LIKE ?1) AND (?2 = 'ALL' OR status = ?2) AND (?3 = 'ALL' OR query_type = ?3) AND (?4 = '' OR timestamp >= ?4) AND (?5 = 'all' OR LOWER(app_name) = ?5)";
+        let app_param = app.to_ascii_lowercase();
         let total: i64 = self
             .conn
             .query_row(
                 &format!("SELECT COUNT(*) FROM query_events {where_clause}"),
-                params![like, status, qtype, since],
+                params![like, status, qtype, since, app_param],
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
 
         let sql = format!(
-            "SELECT id, timestamp, domain, client_ip, query_type, status, upstream_latency_ms, filter_rule, reason FROM query_events {where_clause} ORDER BY timestamp DESC LIMIT ?5 OFFSET ?6"
+            "SELECT id, timestamp, domain, client_ip, app_name, app_path, query_type, status, upstream_latency_ms, filter_rule, reason FROM query_events {where_clause} ORDER BY timestamp DESC LIMIT ?6 OFFSET ?7"
         );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![like, status, qtype, since, limit, offset], |row| {
-                Ok(LogEntry {
-                    id: row.get(0)?,
-                    timestamp: row.get(1)?,
-                    domain: row.get(2)?,
-                    client_ip: row.get(3)?,
-                    query_type: row.get(4)?,
-                    status: row.get(5)?,
-                    upstream_latency_ms: row.get(6)?,
-                    filter_rule: row.get(7)?,
-                    reason: row.get(8)?,
-                })
-            })
+            .query_map(
+                params![
+                    like,
+                    status,
+                    qtype,
+                    since,
+                    app_param,
+                    filter.limit,
+                    filter.offset
+                ],
+                |row| {
+                    Ok(LogEntry {
+                        id: row.get(0)?,
+                        timestamp: row.get(1)?,
+                        domain: row.get(2)?,
+                        client_ip: row.get(3)?,
+                        app_name: row.get(4)?,
+                        app_path: row.get(5)?,
+                        query_type: row.get(6)?,
+                        status: row.get(7)?,
+                        upstream_latency_ms: row.get(8)?,
+                        filter_rule: row.get(9)?,
+                        reason: row.get(10)?,
+                    })
+                },
+            )
             .map_err(|e| e.to_string())?;
         let entries = rows
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         Ok((entries, total))
+    }
+
+    pub fn distinct_logged_apps(&self) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT app_name, app_path FROM query_events WHERE app_name != '' ORDER BY LOWER(app_name) ASC LIMIT 200")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn firewall_rules(&self) -> Result<Vec<crate::firewall::FirewallRule>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, app_name, app_path, enabled, notes, created_at FROM firewall_rules ORDER BY LOWER(app_name) ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(crate::firewall::FirewallRule {
+                    id: row.get(0)?,
+                    app_name: row.get(1)?,
+                    app_path: row.get(2)?,
+                    enabled: row.get(3)?,
+                    notes: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn insert_firewall_rule(
+        &self,
+        app_path: &str,
+        notes: &str,
+    ) -> Result<crate::firewall::FirewallRule, String> {
+        let (app_name, clean_path) = crate::firewall::validate_app_path(app_path)?;
+        let existing = self
+            .conn
+            .query_row(
+                "SELECT id FROM firewall_rules WHERE LOWER(app_path) = LOWER(?1)",
+                params![clean_path],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if existing.is_some() {
+            return Err(format!("A firewall rule for {app_name} already exists."));
+        }
+        let seq = NEXT_RULE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let rule = crate::firewall::FirewallRule {
+            id: format!("fw-{}-{seq}", crate::util::unix_now_millis()),
+            app_name,
+            app_path: clean_path,
+            enabled: true,
+            notes: notes.trim().to_string(),
+            created_at: now_rfc3339(),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO firewall_rules (id, app_name, app_path, enabled, notes, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![rule.id, rule.app_name, rule.app_path, rule.enabled as i64, rule.notes, rule.created_at],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(rule)
+    }
+
+    pub fn set_firewall_rule_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE firewall_rules SET enabled = ?2 WHERE id = ?1",
+                params![id, enabled as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed == 0 {
+            return Err("Firewall rule not found.".into());
+        }
+        Ok(())
+    }
+
+    pub fn delete_firewall_rule(&self, id: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM firewall_rules WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn clear_query_log(&self) -> Result<(), String> {
@@ -1111,6 +1300,8 @@ mod tests {
                     timestamp: now.clone(),
                     domain: "a.example".into(),
                     client_ip: "127.0.0.1".into(),
+                    app_name: "brave.exe".into(),
+                    app_path: "C:\\brave.exe".into(),
                     query_type: "A".into(),
                     status: "BLOCKED".into(),
                     upstream_latency_ms: 0,
@@ -1122,6 +1313,8 @@ mod tests {
                     timestamp: now,
                     domain: "b.example".into(),
                     client_ip: "127.0.0.1".into(),
+                    app_name: String::new(),
+                    app_path: String::new(),
                     query_type: "A".into(),
                     status: "ALLOWED".into(),
                     upstream_latency_ms: 12,
@@ -1140,10 +1333,19 @@ mod tests {
         assert_eq!(daily.iter().map(|b| b.total).sum::<i64>(), 2);
 
         let (filtered, total) = store
-            .query_log("a.ex", "BLOCKED", "A", Some(24), 10, 0)
+            .query_log(&LogQuery {
+                domain: "a.ex",
+                status: "BLOCKED",
+                query_type: "A",
+                app_name: "brave.exe",
+                hours: Some(24),
+                limit: 10,
+                offset: 0,
+            })
             .unwrap();
         assert_eq!(total, 1);
         assert_eq!(filtered[0].domain, "a.example");
+        assert_eq!(store.distinct_logged_apps().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

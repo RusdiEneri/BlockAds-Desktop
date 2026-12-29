@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  AppCandidate,
   AppInfo,
   AppSettings,
   CatalogRow,
@@ -9,49 +10,50 @@ import type {
   FilterList,
   FilterPreview,
   FilterUpdateInput,
+  FirewallRule,
+  FirewallStatus,
   HistoryBucket,
   ImportSummary,
   LiveEvent,
   ProtectionStatus,
   QueryLogEntry,
+  QueryLogRequest,
   RewriteRule,
   SafeSearchRow,
   SchedulerStatus,
   StartupStatus,
   TelemetryStats,
   UpdateResult,
+  WintunStatus,
 } from './types';
 
 export const ipc = {
   getAppInfo: () => invoke<AppInfo>('get_app_info'),
   getProtectionStatus: () => invoke<ProtectionStatus>('get_protection_status'),
   setProtection: (enabled: boolean) => invoke<ProtectionStatus>('set_protection', { enabled }),
+  setProtectionMode: (mode: 'proxy' | 'wintun') =>
+    invoke<ProtectionStatus>('set_protection_mode', { mode }),
+  getWintunStatus: () => invoke<WintunStatus>('get_wintun_status'),
+  installWintun: () => invoke<WintunStatus>('install_wintun'),
   getTelemetry: () => invoke<TelemetryStats>('get_telemetry'),
   getLiveFeed: () => invoke<LiveEvent[]>('get_live_feed'),
 
-  getQueryLog: (
-    domain: string,
-    status: string,
-    limit = 100,
-    offset = 0,
-    queryType: string | null = null,
-    hours: number | null = null
-  ) =>
-    invoke<{ entries: QueryLogEntry[]; total: number }>('get_query_log', {
-      domain,
-      status,
-      queryType,
-      hours,
-      limit,
-      offset,
-    }),
-  exportQueryLog: (
-    domain: string,
-    status: string,
-    queryType: string | null,
-    hours: number | null,
-    format: 'csv' | 'json'
-  ) => invoke<string>('export_query_log', { domain, status, queryType, hours, format }),
+  getQueryLog: (request: QueryLogRequest) =>
+    invoke<{ entries: QueryLogEntry[]; total: number }>('get_query_log', { request }),
+  exportQueryLog: (request: QueryLogRequest, format: 'csv' | 'json') =>
+    invoke<string>('export_query_log', { request, format }),
+  getLoggedApps: () => invoke<AppCandidate[]>('get_logged_apps'),
+  getAppCandidates: () => invoke<AppCandidate[]>('get_app_candidates'),
+
+  getFirewallStatus: () => invoke<FirewallStatus>('get_firewall_status'),
+  getFirewallRules: () => invoke<FirewallRule[]>('get_firewall_rules'),
+  setFirewallEnabled: (enabled: boolean) =>
+    invoke<FirewallStatus>('set_firewall_enabled', { enabled }),
+  addFirewallRule: (appPath: string, notes: string) =>
+    invoke<FirewallRule>('add_firewall_rule', { appPath, notes }),
+  toggleFirewallRule: (id: string, enabled: boolean) =>
+    invoke<void>('toggle_firewall_rule', { id, enabled }),
+  deleteFirewallRule: (id: string) => invoke<void>('delete_firewall_rule', { id }),
   getHistory: (hours: number) => invoke<HistoryBucket[]>('get_history', { hours }),
   clearQueryLog: () => invoke<void>('clear_query_log'),
   simulateQuery: (domain: string, queryType = 'A') =>

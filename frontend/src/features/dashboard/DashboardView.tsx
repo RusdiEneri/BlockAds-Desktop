@@ -207,9 +207,19 @@ export function DashboardView({
             {/* Live 4-stage DNS pipeline strip separated strictly by 1px hairlines */}
             <div className="grid grid-cols-2 divide-x divide-y divide-[var(--color-border)] border-t border-[var(--color-border)] sm:grid-cols-4 sm:divide-y-0">
               <PipelineStage
-                label="Listener"
-                value={running ? `127.0.0.1:${listenPort}` : 'Off'}
-                hint={running ? 'UDP / TCP' : 'Stopped'}
+                label={status?.mode === 'wintun' ? 'Local VPN' : 'Listener'}
+                value={
+                  status?.mode === 'wintun'
+                    ? running && status?.systemDns
+                      ? '10.177.0.1:53'
+                      : 'TUN idle'
+                    : running
+                      ? `127.0.0.1:${listenPort}`
+                      : 'Off'
+                }
+                hint={
+                  status?.mode === 'wintun' ? 'Wintun TUN' : running ? 'UDP / TCP' : 'Stopped'
+                }
                 onClick={() => onNavigate('settings')}
               />
               <PipelineStage
@@ -421,8 +431,9 @@ export function DashboardView({
                       >
                         {entry.domain}
                       </p>
-                      <p className="mono-data mt-0.5 text-[11px] text-[var(--color-on-surface-variant)]">
-                        {entry.time} · {entry.queryType}
+                      <p className="mono-data mt-0.5 truncate text-[11px] text-[var(--color-on-surface-variant)]">
+                        {entry.time}
+                        {entry.appName ? ` · ${entry.appName}` : ''} · {entry.queryType}
                         {entry.status === 'ALLOWED' ? ` · ${entry.latencyMs}ms` : ''}
                       </p>
                     </div>

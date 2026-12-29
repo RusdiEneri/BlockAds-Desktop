@@ -19,7 +19,7 @@ const STAGES = [
 ];
 
 export const SplashScreen: React.FC<SplashScreenProps> = ({
-  version = '0.6.1',
+  version = '0.7.0',
   isReady,
   error,
   onRetry,

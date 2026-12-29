@@ -17,10 +17,12 @@ use crate::dns::rewrite::{Rewriter, Rule};
 use crate::dns::server::Listener;
 use crate::dns::{QueryEvent, Resolver};
 use crate::filter::{Action, Format, Matcher};
+use crate::firewall::{FirewallRule, FirewallStatus, WfpController};
 use crate::platform::{self, StartupStatus};
-use crate::storage::{self, CustomRule, LogEntry, Settings, Store, Subscription};
+use crate::storage::{self, CustomRule, LogEntry, LogQuery, Settings, Store, Subscription};
 use crate::upstream::{self, DoHResolver, FetchOutcome};
 use crate::util;
+use crate::wintun_vpn::{self, WintunStatus, WintunTunnel};
 
 static NEXT_SUB_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -61,6 +63,8 @@ pub struct AppState {
     started_at: Instant,
     listener: Mutex<Option<Listener>>,
     listener_v6: Mutex<Option<Listener>>,
+    wintun: Mutex<Option<WintunTunnel>>,
+    wfp: WfpController,
     loop_running: Arc<AtomicBool>,
     next_update_at: Arc<Mutex<Option<i64>>>,
     peak_qps: AtomicU64,
@@ -73,6 +77,7 @@ struct Core {
     subscriptions: Vec<Subscription>,
     rewrites: Vec<Rule>,
     safe_search: Vec<String>,
+    firewall_rules: Vec<FirewallRule>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,6 +91,8 @@ pub struct LiveEvent {
     pub latency_ms: u32,
     pub rule: String,
     pub client_ip: String,
+    pub app_name: String,
+    pub app_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,10 +101,31 @@ pub struct ProtectionStatus {
     pub running: bool,
     pub armed: bool,
     pub system_dns: bool,
+    pub mode: String,
     pub state: String,
     pub listen_addr: String,
     pub upstream_url: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryLogRequest {
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub status: String,
+    pub query_type: Option<String>,
+    pub app_name: Option<String>,
+    pub hours: Option<i64>,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    #[serde(default)]
+    pub offset: i64,
+}
+
+fn default_limit() -> i64 {
+    200
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -259,13 +287,16 @@ impl AppState {
         let data_dir = platform::data_dir();
         let store = Store::open(&data_dir)?;
         let mut settings = store.settings()?;
-        // Reconcile stale system_dns_integrated if Windows adapters no longer point to loopback.
+        // Reconcile stale system_dns_integrated if Windows adapters no longer point to loopback or TUN DNS.
         if settings.system_dns_integrated {
             let still_routed = platform::adapter_dns_servers()
                 .map(|adapters| {
                     !adapters.is_empty()
                         && adapters.iter().all(|(_, servers)| {
-                            !servers.is_empty() && servers.iter().all(|s| s == "127.0.0.1")
+                            !servers.is_empty()
+                                && servers
+                                    .iter()
+                                    .all(|s| s == "127.0.0.1" || s == wintun_vpn::TUN_DNS_IP)
                         })
                 })
                 .unwrap_or(false);
@@ -278,6 +309,8 @@ impl AppState {
         engine.set_cache_enabled(settings.cache_enabled);
 
         let initial_interval = settings.filter_update_interval_hours;
+        let initial_fw_enabled = settings.firewall_enabled;
+        let initial_fw_rules = store.firewall_rules()?;
         let initial_next = if initial_interval > 0 {
             Some(util::unix_now() + initial_interval * 3600)
         } else {
@@ -290,6 +323,7 @@ impl AppState {
                 subscriptions: store.subscriptions()?,
                 rewrites: store.rewrites()?,
                 safe_search: store.safe_search_enabled()?,
+                firewall_rules: initial_fw_rules.clone(),
             }),
             engine: Arc::clone(&engine),
             db: Arc::new(Mutex::new(store)),
@@ -302,6 +336,8 @@ impl AppState {
             started_at: Instant::now(),
             listener: Mutex::new(None),
             listener_v6: Mutex::new(None),
+            wintun: Mutex::new(None),
+            wfp: WfpController::new(),
             loop_running: Arc::new(AtomicBool::new(true)),
             next_update_at: Arc::new(Mutex::new(initial_next)),
             peak_qps: AtomicU64::new(0),
@@ -312,6 +348,9 @@ impl AppState {
         state.rebuild_index()?;
         state.rebuild_rewrites();
         state.rebuild_upstream()?;
+        if initial_fw_enabled {
+            let _ = state.wfp.sync(true, &initial_fw_rules);
+        }
         state.start_writer(app);
         Ok(state)
     }
@@ -334,6 +373,8 @@ impl AppState {
                     event.filter_rule.clone()
                 },
                 client_ip: event.client_ip.clone(),
+                app_name: event.app_name.clone(),
+                app_path: event.app_path.clone(),
             };
             {
                 let mut feed = feed.lock();
@@ -350,6 +391,8 @@ impl AppState {
                         timestamp: event.timestamp.clone(),
                         domain: event.domain.clone(),
                         client_ip: event.client_ip.clone(),
+                        app_name: event.app_name.clone(),
+                        app_path: event.app_path.clone(),
                         query_type: event.query_type.clone(),
                         status: event.decision.as_str().to_string(),
                         upstream_latency_ms: event.latency_ms as i64,
@@ -510,21 +553,38 @@ impl AppState {
 
     fn protection_status(&self) -> ProtectionStatus {
         let core = self.core.read();
+        let mode = core.settings.protection_mode.clone();
+        let tun_active = self.wintun.lock().is_some();
         let listener = self.listener.lock();
-        let running = listener.is_some();
-        let listen_addr = listener
-            .as_ref()
-            .map(|l| format!("127.0.0.1:{}", l.port()))
-            .unwrap_or_else(|| "-".to_string());
+        let running = listener.is_some() || tun_active;
+        let listen_addr = if tun_active {
+            format!(
+                "{} -> {}:53 (TUN)",
+                wintun_vpn::TUN_CLIENT_IP,
+                wintun_vpn::TUN_DNS_IP
+            )
+        } else {
+            listener
+                .as_ref()
+                .map(|l| format!("127.0.0.1:{}", l.port()))
+                .unwrap_or_else(|| "-".to_string())
+        };
         drop(listener);
         let armed = self.armed.load(Ordering::Relaxed);
-        let system_dns = armed && core.settings.system_dns_integrated;
+        let system_dns = armed && (tun_active || core.settings.system_dns_integrated);
         let message = if !running {
             "The DNS listener is not running. Restart the app to rebind it.".to_string()
         } else if !armed {
-            "The engine listens on loopback only. Windows traffic still uses its current DNS servers.".to_string()
+            if mode == "wintun" {
+                "Local VPN (Wintun) mode is selected. Enable protection to start the virtual TUN adapter.".to_string()
+            } else {
+                "The engine listens on loopback only. Windows traffic still uses its current DNS servers.".to_string()
+            }
+        } else if tun_active {
+            "Local VPN (BlockAds VPN TUN) is active. All adapter DNS queries pass through Wintun."
+                .to_string()
         } else if system_dns {
-            "System DNS is routed through BlockAds. Filtering covers every application.".to_string()
+            "System DNS is routed through BlockAds loopback proxy. Filtering covers every application.".to_string()
         } else {
             "Filtering is active on the loopback listener. Enable system wide DNS to cover all applications.".to_string()
         };
@@ -532,6 +592,7 @@ impl AppState {
             running,
             armed,
             system_dns,
+            mode,
             state: if !running {
                 "STOPPED"
             } else if armed {
@@ -544,6 +605,10 @@ impl AppState {
             upstream_url: core.settings.upstream_doh_url.clone(),
             message,
         }
+    }
+
+    fn stop_wintun(&self) {
+        self.wintun.lock().take();
     }
 
     fn persist_settings(&self, settings: &Settings) -> Result<(), String> {
@@ -845,9 +910,46 @@ pub async fn set_protection(
 ) -> Result<ProtectionStatus, String> {
     let state = Arc::clone(state.inner());
     let status = tauri::async_runtime::spawn_blocking(move || -> Result<ProtectionStatus, String> {
+        let mode = state.core.read().settings.protection_mode.clone();
+        if !enabled {
+            state.armed.store(false, Ordering::Relaxed);
+            state.engine.set_filtering_enabled(false);
+            let was_integrated = state.core.read().settings.system_dns_integrated;
+            let was_tun = state.wintun.lock().is_some();
+            if was_integrated || was_tun {
+                let _ = platform::restore_system_dns();
+            }
+            state.stop_wintun();
+            let mut settings = state.core.read().settings.clone();
+            settings.system_dns_integrated = false;
+            state.persist_settings(&settings)?;
+            state.core.write().settings = settings;
+            return Ok(state.protection_status());
+        }
+
+        if mode == "wintun" {
+            let tunnel = WintunTunnel::start(Arc::clone(&state.engine))?;
+            *state.wintun.lock() = Some(tunnel);
+            state.armed.store(true, Ordering::Relaxed);
+            state.engine.set_filtering_enabled(true);
+            let outcome = platform::apply_system_dns_target(wintun_vpn::TUN_DNS_IP, None);
+            let mut settings = state.core.read().settings.clone();
+            settings.system_dns_integrated = outcome.is_ok();
+            state.persist_settings(&settings)?;
+            state.core.write().settings = settings;
+            if let Err(message) = outcome {
+                state.stop_wintun();
+                state.armed.store(false, Ordering::Relaxed);
+                *state.last_error.write() = Some(message.clone());
+                return Err(message);
+            }
+            return Ok(state.protection_status());
+        }
+
+        state.stop_wintun();
         state.ensure_listener()?;
 
-        if enabled && !state.listener_is_standard() {
+        if !state.listener_is_standard() {
             state.armed.store(true, Ordering::Relaxed);
             state.engine.set_filtering_enabled(true);
             let mut status = state.protection_status();
@@ -855,19 +957,12 @@ pub async fn set_protection(
             return Ok(status);
         }
 
-        state.armed.store(enabled, Ordering::Relaxed);
-        state.engine.set_filtering_enabled(enabled);
+        state.armed.store(true, Ordering::Relaxed);
+        state.engine.set_filtering_enabled(true);
 
-        let was_integrated = state.core.read().settings.system_dns_integrated;
-        let outcome = if enabled {
-            platform::apply_system_dns(state.ipv6_bound())
-        } else if was_integrated {
-            platform::restore_system_dns()
-        } else {
-            Ok("System DNS was already untouched.".into())
-        };
+        let outcome = platform::apply_system_dns(state.ipv6_bound());
         let mut settings = state.core.read().settings.clone();
-        settings.system_dns_integrated = enabled && outcome.is_ok();
+        settings.system_dns_integrated = outcome.is_ok();
         state.persist_settings(&settings)?;
         state.core.write().settings = settings;
 
@@ -883,6 +978,56 @@ pub async fn set_protection(
     .map_err(|e| e.to_string())??;
     let _ = app.emit("protection:changed", &status);
     Ok(status)
+}
+
+#[tauri::command]
+pub async fn set_protection_mode(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mode: String,
+) -> Result<ProtectionStatus, String> {
+    let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+        "proxy" => "proxy",
+        "wintun" => "wintun",
+        _ => return Err("Protection mode must be 'proxy' or 'wintun'.".into()),
+    };
+    let state = Arc::clone(state.inner());
+    let status =
+        tauri::async_runtime::spawn_blocking(move || -> Result<ProtectionStatus, String> {
+            let was_armed = state.armed.load(Ordering::Relaxed);
+            if was_armed {
+                let _ = platform::restore_system_dns();
+                state.stop_wintun();
+                state.armed.store(false, Ordering::Relaxed);
+            }
+            let mut settings = state.core.read().settings.clone();
+            settings.protection_mode = normalized.to_string();
+            settings.system_dns_integrated = false;
+            state.persist_settings(&settings)?;
+            state.core.write().settings = settings;
+            Ok(state.protection_status())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+    let _ = app.emit("protection:changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn get_wintun_status(state: State<'_, Arc<AppState>>) -> WintunStatus {
+    let running = state.wintun.lock().is_some();
+    wintun_vpn::wintun_status(running)
+}
+
+#[tauri::command]
+pub async fn install_wintun(state: State<'_, Arc<AppState>>) -> Result<WintunStatus, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        wintun_vpn::install_wintun_dll()?;
+        Ok(wintun_vpn::wintun_status(state.wintun.lock().is_some()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -945,22 +1090,18 @@ pub fn get_live_feed(state: State<'_, Arc<AppState>>) -> Vec<LiveEvent> {
 #[tauri::command]
 pub fn get_query_log(
     state: State<'_, Arc<AppState>>,
-    domain: String,
-    status: String,
-    query_type: Option<String>,
-    hours: Option<i64>,
-    limit: i64,
-    offset: i64,
+    request: QueryLogRequest,
 ) -> Result<serde_json::Value, String> {
     let db = state.db.lock();
-    let (entries, total) = db.query_log(
-        &domain,
-        &status,
-        query_type.as_deref().unwrap_or("ALL"),
-        hours,
-        limit.clamp(1, 500),
-        offset.max(0),
-    )?;
+    let (entries, total) = db.query_log(&LogQuery {
+        domain: &request.domain,
+        status: &request.status,
+        query_type: request.query_type.as_deref().unwrap_or("ALL"),
+        app_name: request.app_name.as_deref().unwrap_or("ALL"),
+        hours: request.hours,
+        limit: request.limit.clamp(1, 500),
+        offset: request.offset.max(0),
+    })?;
     Ok(serde_json::json!({ "entries": entries, "total": total }))
 }
 
@@ -978,30 +1119,30 @@ fn csv_cell(raw: &str) -> String {
 #[tauri::command]
 pub fn export_query_log(
     state: State<'_, Arc<AppState>>,
-    domain: String,
-    status: String,
-    query_type: Option<String>,
-    hours: Option<i64>,
+    request: QueryLogRequest,
     format: String,
 ) -> Result<String, String> {
-    let (entries, _) = state.db.lock().query_log(
-        &domain,
-        &status,
-        query_type.as_deref().unwrap_or("ALL"),
-        hours,
-        5_000,
-        0,
-    )?;
+    let (entries, _) = state.db.lock().query_log(&LogQuery {
+        domain: &request.domain,
+        status: &request.status,
+        query_type: request.query_type.as_deref().unwrap_or("ALL"),
+        app_name: request.app_name.as_deref().unwrap_or("ALL"),
+        hours: request.hours,
+        limit: 5_000,
+        offset: 0,
+    })?;
     if format.eq_ignore_ascii_case("json") {
         return serde_json::to_string_pretty(&entries).map_err(|e| e.to_string());
     }
-    let mut out =
-        String::from("timestamp,domain,query_type,status,latency_ms,client_ip,rule,reason\n");
+    let mut out = String::from(
+        "timestamp,domain,app_name,query_type,status,latency_ms,client_ip,rule,reason\n",
+    );
     for entry in entries {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{}\n",
             csv_cell(&entry.timestamp),
             csv_cell(&entry.domain),
+            csv_cell(&entry.app_name),
             csv_cell(&entry.query_type),
             csv_cell(&entry.status),
             entry.upstream_latency_ms,
@@ -1011,6 +1152,166 @@ pub fn export_query_log(
         ));
     }
     Ok(out)
+}
+
+#[tauri::command]
+pub fn get_logged_apps(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::app_lookup::AppCandidate>, String> {
+    let rows = state.db.lock().distinct_logged_apps()?;
+    Ok(rows
+        .into_iter()
+        .map(|(app_name, app_path)| crate::app_lookup::AppCandidate { app_name, app_path })
+        .collect())
+}
+
+#[tauri::command]
+pub fn get_app_candidates(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<crate::app_lookup::AppCandidate>, String> {
+    let mut map: HashMap<String, crate::app_lookup::AppCandidate> = HashMap::new();
+    for app in crate::app_lookup::list_running_apps() {
+        map.insert(app.app_path.to_ascii_lowercase(), app);
+    }
+    for (app_name, app_path) in state.db.lock().distinct_logged_apps()? {
+        if !app_path.is_empty() {
+            map.entry(app_path.to_ascii_lowercase())
+                .or_insert(crate::app_lookup::AppCandidate { app_name, app_path });
+        }
+    }
+    let mut out: Vec<_> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        a.app_name
+            .to_ascii_lowercase()
+            .cmp(&b.app_name.to_ascii_lowercase())
+    });
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn get_firewall_status(state: State<'_, Arc<AppState>>) -> FirewallStatus {
+    let enabled = state.core.read().settings.firewall_enabled;
+    let elevated = platform::is_elevated();
+    let active_filters = state.wfp.active_filter_count();
+    let enforced = enabled && elevated && active_filters > 0;
+    let message = if !enabled {
+        "Per-app firewall is paused. Saved rules remain in SQLite.".into()
+    } else if !elevated {
+        "Rules are saved, but WFP enforcement requires running BlockAds Desktop as administrator."
+            .into()
+    } else {
+        format!("WFP dynamic session active with {active_filters} block filter(s) across IPv4 and IPv6.")
+    };
+    FirewallStatus {
+        enabled,
+        enforced,
+        elevated,
+        active_filters,
+        message,
+    }
+}
+
+#[tauri::command]
+pub fn get_firewall_rules(state: State<'_, Arc<AppState>>) -> Vec<FirewallRule> {
+    state.core.read().firewall_rules.clone()
+}
+
+#[tauri::command]
+pub async fn set_firewall_enabled(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<FirewallStatus, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut settings = state.core.read().settings.clone();
+        settings.firewall_enabled = enabled;
+        state.persist_settings(&settings)?;
+        let rules = {
+            let mut core = state.core.write();
+            core.settings = settings;
+            core.firewall_rules.clone()
+        };
+        Ok(state.wfp.sync(enabled, &rules))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn add_firewall_rule(
+    state: State<'_, Arc<AppState>>,
+    app_path: String,
+    notes: String,
+) -> Result<FirewallRule, String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let rule = state.db.lock().insert_firewall_rule(&app_path, &notes)?;
+        let (fw_enabled, rules) = {
+            let mut core = state.core.write();
+            core.firewall_rules.push(rule.clone());
+            core.firewall_rules.sort_by(|a, b| {
+                a.app_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.app_name.to_ascii_lowercase())
+            });
+            (core.settings.firewall_enabled, core.firewall_rules.clone())
+        };
+        if fw_enabled {
+            let _ = state.wfp.sync(true, &rules);
+        }
+        Ok(rule)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn toggle_firewall_rule(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        state.db.lock().set_firewall_rule_enabled(&id, enabled)?;
+        let (fw_enabled, rules) = {
+            let mut core = state.core.write();
+            for rule in core.firewall_rules.iter_mut() {
+                if rule.id == id {
+                    rule.enabled = enabled;
+                }
+            }
+            (core.settings.firewall_enabled, core.firewall_rules.clone())
+        };
+        if fw_enabled {
+            let _ = state.wfp.sync(true, &rules);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn delete_firewall_rule(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    let state = Arc::clone(state.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        state.db.lock().delete_firewall_rule(&id)?;
+        let (fw_enabled, rules) = {
+            let mut core = state.core.write();
+            core.firewall_rules.retain(|r| r.id != id);
+            (core.settings.firewall_enabled, core.firewall_rules.clone())
+        };
+        if fw_enabled {
+            let _ = state.wfp.sync(true, &rules);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2001,10 +2302,21 @@ pub fn run() {
             get_app_info,
             get_protection_status,
             set_protection,
+            set_protection_mode,
+            get_wintun_status,
+            install_wintun,
             get_telemetry,
             get_live_feed,
             get_query_log,
             export_query_log,
+            get_logged_apps,
+            get_app_candidates,
+            get_firewall_status,
+            get_firewall_rules,
+            set_firewall_enabled,
+            add_firewall_rule,
+            toggle_firewall_rule,
+            delete_firewall_rule,
             clear_query_log,
             get_history,
             simulate_query,
@@ -2069,25 +2381,30 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 if let Some(state) = app.try_state::<Arc<AppState>>() {
                     state.engine.set_filtering_enabled(false);
                     state.armed.store(false, Ordering::Relaxed);
-                    if state.core.read().settings.system_dns_integrated {
+                    let was_tun = state.wintun.lock().is_some();
+                    if state.core.read().settings.system_dns_integrated || was_tun {
                         let _ = platform::restore_system_dns();
                         let mut settings = state.core.read().settings.clone();
                         settings.system_dns_integrated = false;
                         let _ = state.persist_settings(&settings);
                         state.core.write().settings = settings;
                     }
+                    state.stop_wintun();
                     let _ = app.emit("protection:changed", state.protection_status());
                 }
             }
             "quit" => {
                 if let Some(state) = app.try_state::<Arc<AppState>>() {
-                    if state.core.read().settings.system_dns_integrated {
+                    let was_tun = state.wintun.lock().is_some();
+                    if state.core.read().settings.system_dns_integrated || was_tun {
                         let _ = platform::restore_system_dns();
                         let mut settings = state.core.read().settings.clone();
                         settings.system_dns_integrated = false;
                         let _ = state.persist_settings(&settings);
                         state.core.write().settings = settings;
                     }
+                    state.stop_wintun();
+                    state.wfp.clear();
                     state.loop_running.store(false, Ordering::Relaxed);
                     state.flush_logs();
                 }
