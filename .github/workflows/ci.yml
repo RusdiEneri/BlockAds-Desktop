@@ -43,7 +43,7 @@ jobs:
       # Caching the registry and the target dir keeps the job under a few
       # minutes instead of rebuilding every crate from scratch.
       - name: Cache cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
